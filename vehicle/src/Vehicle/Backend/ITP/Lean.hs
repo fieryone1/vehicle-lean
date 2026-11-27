@@ -26,7 +26,7 @@ import Vehicle.Data.AST.Expr.Scoped ()
 import Vehicle.Data.Builtin.Core
 import Vehicle.Data.Builtin.Decidability
 import Vehicle.Data.Builtin.Interface (Accessor (..))
-import Vehicle.Data.Code.Interface (ConstTensorArgs (..), IsArgs (..), TensorTypeArgs (..), VectorLitArgs (..), pattern ICons, pattern INatLiteral, pattern INil)
+import Vehicle.Data.Code.Interface (ConstTensorArgs (..), IsArgs (..), TensorTypeArgs (..), VectorLitArgs (..), pattern ICons, pattern IDimNil, pattern INatLiteral, pattern INil)
 import Vehicle.Data.Real (ExtendedRational (..))
 import Vehicle.Data.Tensor
   ( Tensor (..),
@@ -58,6 +58,7 @@ compileProgToLean prog options =
           unAnnotate
             ( (vsep2 :: [Code] -> Code)
                 [ "import Mathlib",
+                  "import VehicleLean.Basic",
                   "noncomputable section",
                   programDoc
                 ]
@@ -207,7 +208,7 @@ compileDecl _opts = \case
     Just <$> compilePostulate n t
   DefFunction p n funSort t e -> case funSort of
     -- Types are emitted as 'abbrev' so that Lean can see through them during
-    -- typeclass resolution (e.g. to find pointwise `+` on `Fin 2 → ℝ`).
+    -- typeclass resolution (e.g. to find pointwise `+` on `Holor ℝ [2]`).
     TypeDecl binderCount -> Just <$> compileFunctionDecl "abbrev" n binderCount t e
     FunctionDecl binderCount Nothing -> Just <$> compileFunctionDecl "def" n binderCount t e
     FunctionDecl _ (Just AnnProperty) -> Just <$> compileProperty n e
@@ -447,20 +448,20 @@ compileBuiltin b args = case b of
     ReduceMulRatTensor -> unsupportedError
     ConstTensor -> compileConstTensor args
     QuantifyRatTensor q -> compileQuantifierFunction q args
-    AtTensor -> compileAt args
+    AtTensor -> compileAt (Just "Holor.at") args
     If -> compileNotationAndArgs NotAssociative loosest "if $0 then $1 else $2" Nothing args
     ForeachTensor -> compileForeach args
-    StackTensor -> compileStack args
+    StackTensor -> compileStack "Holor.stack" args
     Transpose -> unsupportedError
-    AtVector -> compileAt args
+    AtVector -> compileAt Nothing args
     ForeachVector -> compileForeach args
     QuantifyRecord q -> compileQuantifierFunction q args
     SearchRatTensor {} -> unsupportedError
     WhereTensor {} -> unsupportedError
     Iterate -> unsupportedError
-    Pow {} -> unsupportedError
-    Log {} -> unsupportedError
-    Exp {} -> unsupportedError
+    Pow {} -> compileNotationAndArgs RightAssociative (leanPrec 75) "$0 ^ $1" Nothing args
+    Log {} -> compileApplication "Real.log" args
+    Exp {} -> compileApplication "Real.exp" args
   DecidabilityBuiltinFunction f -> case f of
     PropType -> return $ atom "Prop"
     PropTrue -> return $ atom "True"
@@ -475,7 +476,7 @@ compileBuiltin b args = case b of
     BoolTensorToProp -> monoError
     BoolVectorToProp -> monoError
     PropQuantifyIndex q -> compileQuantifierFunction q args
-    PropQuantifyInList {} -> unsupportedError
+    PropQuantifyInList q -> compileQuantifierInList q args
     PropNaryProduct -> unsupportedError
     PropNaryProductForeach -> unsupportedError
     PropNaryProductAt -> unsupportedError
@@ -494,14 +495,108 @@ compileBuiltin b args = case b of
         "Monomorphisation should have got rid of"
           <+> quotePretty (show b)
 
+--------------------------------------------------------------------------------
+-- Rank-dependent tensor builtins
+
+-- | The dimension argument a tensor builtin is applied at. By convention it is
+-- the last non-explicit argument (e.g. `{ds} x y`, `{A} {d} {ds} t i`).
+builtinDims :: [Arg DecidabilityBuiltin] -> Maybe (Expr DecidabilityBuiltin)
+builtinDims args = case filter (not . isExplicit) args of
+  [] -> Nothing
+  implicitArgs -> Just (argExpr (last implicitArgs))
+
+isNilDims :: Expr DecidabilityBuiltin -> Bool
+isNilDims = \case
+  IDimNil -> True
+  _ -> False
+
+-- | Compiles tensor builtins whose Lean translation depends on the rank of the
+-- tensors involved. Scalars (rank 0) are compiled to plain `ℝ`/`Bool` values, so
+-- they use the ordinary operators; everything else uses the `Holor` library.
+-- Returns 'Nothing' if the builtin should be compiled by 'compileBuiltin'.
+--
+-- Takes all the arguments (including inserted dimension arguments) and the
+-- user-visible arguments.
+compileTensorBuiltin ::
+  (MonadLeanCompile m) =>
+  DecidabilityBuiltin ->
+  [Arg DecidabilityBuiltin] ->
+  [Arg DecidabilityBuiltin] ->
+  Maybe (m Code)
+compileTensorBuiltin b allArgs userArgs = case b of
+  StandardBuiltinFunction f -> case f of
+    -- Boolean operations
+    And -> whenTensor $ compileApplication "Holor.pointwiseAnd" userArgs
+    Or -> whenTensor $ compileApplication "Holor.pointwiseOr" userArgs
+    Not -> whenTensor $ compileApplication "Holor.pointwiseNot" userArgs
+    Implies -> whenTensor $ compileNotationAndArgs NotAssociative functionApplicationPrecedence "Holor.pointwiseOr (Holor.pointwiseNot $0) $1" Nothing userArgs
+    -- Arithmetic (`+`, `-` and negation are provided by Mathlib's instances on `Holor`)
+    Mul MulRatTensor -> whenTensor $ compileApplication "Holor.HadamardMul" userArgs
+    Div DivRatTensor -> whenTensor $ compileApplication "Holor.pointwiseDiv" userArgs
+    Min MinRatTensor -> whenTensor $ compileNotationAndArgs LeftAssociative (leanPrec 69) "$0 ⊓ $1" Nothing userArgs
+    Max MaxRatTensor -> whenTensor $ compileNotationAndArgs LeftAssociative (leanPrec 68) "$0 ⊔ $1" Nothing userArgs
+    Pow PowRatTensor -> whenTensor $ compileApplication "Holor.pointwisePow" userArgs
+    Log LogRatTensor -> whenTensor $ compileApplication "Holor.pointwiseLog" userArgs
+    Exp ExpRatTensor -> whenTensor $ compileApplication "Holor.pointwiseExp" userArgs
+    -- Comparisons: `pointwise` dims non-empty and nothing reduced
+    CompareRatTensor op -> case allArgs of
+      (pointwiseDims : _) | not (isNilDims (argExpr pointwiseDims)) ->
+        case decideIfPointwiseOrReductionComparison allArgs of
+          Pointwise as -> Just $ compilePointwiseComparison op as
+          -- Reduced comparisons use the `LE`/`DecidableEq` instances on `Holor`,
+          -- which quantify over all elements.
+          Reduced {} -> Nothing
+      _ -> Nothing
+    -- Reductions: a reduction of a scalar is the scalar itself
+    ReduceAndTensor -> reduction "Holor.reduceAnd"
+    ReduceOrTensor -> reduction "Holor.reduceOr"
+    ReduceAddRatTensor -> reduction "Holor.reduceAdd"
+    ReduceMinRatTensor -> reduction "Holor.reduceMin"
+    ReduceMaxRatTensor -> reduction "Holor.reduceMax"
+    ReduceMulRatTensor -> reduction "Holor.reduceMul"
+    -- Constructors / eliminators
+    AtTensor -> Just $ compileAt (Just (if isScalar then "Holor.get" else "Holor.at")) userArgs
+    ForeachTensor -> Just $ compileForeachTensor (if isScalar then "Holor.ofFn" else "Holor.stack") userArgs
+    StackTensor -> Just $ compileStack (if isScalar then "Holor.ofFn" else "Holor.stack") userArgs
+    ConstTensor -> Just $ compileConstTensor userArgs
+    _ -> Nothing
+  _ -> Nothing
+  where
+    dims = builtinDims allArgs
+    isScalar = maybe False isNilDims dims
+    isTensor = maybe False (not . isNilDims) dims
+
+    whenTensor k = if isTensor then Just k else Nothing
+
+    reduction fn = case userArgs of
+      [x]
+        | isTensor -> Just $ compileApplication fn [x]
+        | otherwise -> Just $ compileExpr (argExpr x)
+      _ -> Nothing
+
+-- | Pointwise comparison of tensors, producing a tensor of booleans.
+compilePointwiseComparison :: (MonadLeanCompile m) => ComparisonOp -> [Arg DecidabilityBuiltin] -> m Code
+compilePointwiseComparison op args = case op of
+  Le -> compileApplication "Holor.pointwiseLE" args
+  Lt -> compileApplication "Holor.pointwiseLT" args
+  Ge -> compileApplication "Holor.pointwiseLE" (reverse args)
+  Gt -> compileApplication "Holor.pointwiseLT" (reverse args)
+  Eq -> compileApplication "Holor.pointwiseEq" args
+  Ne -> compileApplication "Holor.pointwiseNe" args
+
 compileFunctionType :: (MonadLeanCompile m) => [Arg DecidabilityBuiltin] -> m Code
 compileFunctionType = compileNotationAndArgs RightAssociative (leanPrec 25) "$0 → $1" (Just "implies")
 
 compileApp :: (MonadLeanCompile m) => Expr DecidabilityBuiltin -> NonEmpty (Arg DecidabilityBuiltin) -> m Code
 compileApp fun args = case fun of
   Builtin _p b -> do
+    let allArgs = NonEmpty.toList args
     let userArgs = builtinAppArgs b args
-    compileBuiltin b userArgs
+    -- Tensor builtins whose compilation depends on the rank of the tensor
+    -- they are applied to are handled first.
+    case compileTensorBuiltin b allArgs userArgs of
+      Just compiled -> compiled
+      Nothing -> compileBuiltin b userArgs
   _ -> do
     let userArgs = NonEmpty.filter (not . wasInsertedByCompiler) args
     cFun <- compileExpr fun
@@ -524,10 +619,8 @@ bracketOne level c = do
 compileDerivedFunction :: (MonadLeanCompile m) => DerivedFunction -> [Arg DecidabilityBuiltin] -> m Code
 compileDerivedFunction fn args = case fn of
   QuantifyIndex q -> compileQuantifierFunction q args
-  QuantifyInList {} -> unsupported
+  QuantifyInList q -> compileQuantifierInList q args
   TypeAnn -> compileNotationAndArgs NotAssociative Nothing "($1 : $0)" Nothing args
-  where
-    unsupported = developerError $ "Compilation of stdlib function" <+> quotePretty fn <+> "not implemented"
 
 -- | Quantifiers are compiled to Lean's native `∀ x : T, ...` / `∃ x : T, ...`
 compileQuantifierFunction :: (MonadLeanCompile m) => Quantifier -> [Arg DecidabilityBuiltin] -> m Code
@@ -536,6 +629,22 @@ compileQuantifierFunction q args = case reverse args of
   _ ->
     compilerDeveloperError $
       "compilation of quantifier" <+> quotePretty q <+> "with args" <+> prettyVerbose args <+> "to Lean unsupported"
+
+
+compileQuantifierInList :: (MonadLeanCompile m) => Quantifier -> [Arg DecidabilityBuiltin] -> m Code
+compileQuantifierInList q args = case args of
+  [ExplicitArg _ (Lam _ binder body), listArg] -> do
+    -- The list is outside the scope of the bound variable.
+    cList <- compileExpr (argExpr listArg)
+    cList' <- bracketOne (leanPrec 51) cList
+    (_, cBody) <- compileBinders [binder] (compileExpr body)
+    let quant = case q of
+          Forall -> "∀"
+          Exists -> "∃"
+    return $ annotate loosest (quant <+> pretty (getBinderName binder) <+> "∈" <+> cList' <> "," <+> cBody)
+  _ ->
+    compilerDeveloperError $
+      "compilation of list quantifier" <+> quotePretty q <+> "with args" <+> prettyVerbose args <+> "to Lean unsupported"
 
 compileTypeLevelQuantifier ::
   (MonadLeanCompile m) =>
@@ -577,27 +686,24 @@ bracketArgs argLevels args = traverse bracketArg (zip argLevels args)
 compileNatLiteral :: Int -> Code
 compileNatLiteral i = atom $ pretty i
 
--- | Compile a tensor type to nested functions out of Fin:
 
 compileTensorType :: (MonadLeanCompile m) => [Arg DecidabilityBuiltin] -> m Code
 compileTensorType args = case getExpr accessSpine args of
   Just (TensorTypeArgs elemTypeArg dimsArg) -> do
     elemType <- compileExpr elemTypeArg
     dims <- compileDimList dimsArg
-    dims' <- bracketArgs (replicate (length dims) functionApplicationPrecedence) (fmap explicit dims)
-    let finTypes = fmap (\d -> "Fin" <+> d) dims'
-    case finTypes of
+    case dims of
       [] -> return elemType
       _ -> do
-        elemType' <- bracketOne (leanPrec 26) elemType
-        return $ annotate (leanPrec 25) (concatWith (surround " → ") (finTypes <> [elemType']))
+        elemType' <- bracketOne functionApplicationPrecedence elemType
+        let dimList = atom $ brackets (concatWith (surround ", ") dims)
+        return $ annotate functionApplicationPrecedence ("Holor" <+> elemType' <+> dimList)
   Nothing -> developerError "compileTensorType: expected element type and dimension list"
 
--- | Compiles `Vector A n` as `Fin n → A`.
 compileVectorType :: (MonadLeanCompile m) => [Arg DecidabilityBuiltin] -> m Code
 compileVectorType = compileNotationAndArgs RightAssociative (leanPrec 25) "Fin $0 → $1" Nothing
 
--- | Walk a Nat-Cons/Nil dimension list expression and compile each element.
+
 compileDimList :: (MonadLeanCompile m) => Expr DecidabilityBuiltin -> m [Code]
 compileDimList = go []
   where
@@ -612,14 +718,16 @@ compileDimList = go []
     compileDimElem (INatLiteral n) = return $ atom (pretty n)
     compileDimElem e = compileExpr e
 
--- | Tensor literals are nested `![a, b, c]` vectors (scalars are just the element).
 compileTensorLiteral :: (a -> Code) -> Tensor a -> Code
 compileTensorLiteral compileElement t = case (shapeOf t, toList t) of
   ([], [x]) -> compileElement x
   _ -> foldMapTensor compileElement toTensor t
   where
     toTensor :: TensorShape -> [Code] -> Code
-    toTensor _shape values = atom $ "![" <> concatWith (surround ", ") values <> "]"
+    toTensor elemShape values = do
+      let vec = "![" <> concatWith (surround ", ") values <> "]"
+      let fn = if null elemShape then "Holor.ofFn" else "Holor.stack"
+      annotate functionApplicationPrecedence (fn <+> vec)
 
 compileBoolLiteral :: Bool -> Code
 compileBoolLiteral = \case
@@ -641,8 +749,7 @@ compileLam binder expr = do
   (cBinders, cBody) <- compileBinders (binder : binders) (compileExpr body)
   return $ annotate loosest ("fun" <+> hsep cBinders <+> "=>" <+> cBody)
 
--- | Comparisons. The 'Bool' flag says whether the result is a Lean `Bool`
--- (in which case the proposition is wrapped in `decide`) or a `Prop`.
+
 compileComparison :: (MonadLeanCompile m) => Bool -> ComparisonOp -> [Arg DecidabilityBuiltin] -> m Code
 compileComparison isBool op =
   compileNotationAndArgs NotAssociative (leanPrec 50) template Nothing
@@ -660,48 +767,55 @@ compileComparison isBool op =
       | isBool = "decide ($0 " <> opDoc <> " $1)"
       | otherwise = "$0 " <> opDoc <> " $1"
 
--- | Indexing into a tensor or vector is just function application: `x i`.
-compileAt :: (MonadLeanCompile m) => [Arg DecidabilityBuiltin] -> m Code
-compileAt = \case
-  [tensorArg, indexArg] -> do
-    tensor <- compileExpr (argExpr tensorArg)
-    tensor' <- bracketFunction tensor
-    compileApplication tensor' [indexArg]
+
+compileAt :: (MonadLeanCompile m) => Maybe Code -> [Arg DecidabilityBuiltin] -> m Code
+compileAt mFn = \case
+  [tensorArg, indexArg] -> case mFn of
+    Just fn -> compileApplication fn [tensorArg, indexArg]
+    Nothing -> do
+      tensor <- compileExpr (argExpr tensorArg)
+      tensor' <- bracketFunction tensor
+      compileApplication tensor' [indexArg]
   _ -> developerError "compileAt: expected a tensor and an index"
 
--- | `foreach i . e` is just the function `fun i => e`.
+
 compileForeach :: (MonadLeanCompile m) => [Arg DecidabilityBuiltin] -> m Code
 compileForeach args = case reverse args of
   (lamArg : _) -> compileExpr (argExpr lamArg)
   [] -> developerError "compileForeach: missing function argument"
 
--- | Constant tensors are constant functions, nested once per dimension.
+
+compileForeachTensor :: (MonadLeanCompile m) => Code -> [Arg DecidabilityBuiltin] -> m Code
+compileForeachTensor fn args = case reverse args of
+  (lamArg : _) -> compileApplication fn [lamArg]
+  [] -> developerError "compileForeachTensor: missing function argument"
+
 compileConstTensor :: (MonadLeanCompile m) => [Arg DecidabilityBuiltin] -> m Code
 compileConstTensor args = case getExpr accessSpine args of
   Just (ConstTensorArgs _t v ds) -> do
-    value <- compileExpr v
     dims <- compileDimList ds
-    value' <- bracketOne functionApplicationPrecedence value
-    let wrap inner = "Function.const _" <+> inner
-    let nested = foldr (\_ inner -> annotate functionApplicationPrecedence (wrap (parensIfNeeded inner))) value' dims
-    return nested
+    case dims of
+      [] -> compileExpr v
+      _ -> do
+        value <- compileExpr v
+        value' <- bracketOne functionApplicationPrecedence value
+        let dimList = atom $ brackets (concatWith (surround ", ") dims)
+        return $ annotate functionApplicationPrecedence ("Holor.const" <+> dimList <+> value')
   Nothing -> developerError "Malformed constant tensor"
-  where
-    parensIfNeeded :: Code -> Code
-    parensIfNeeded c = case getPrecedence c of
-      Just _ -> parens c
-      Nothing -> c
 
-compileStack :: (MonadLeanCompile m) => [Arg DecidabilityBuiltin] -> m Code
-compileStack args = toVec args
+
+compileStack :: (MonadLeanCompile m) => Code -> [Arg DecidabilityBuiltin] -> m Code
+compileStack fn args = do
+  vec <- toVec args
+  return $ annotate functionApplicationPrecedence (fn <+> vec)
 
 compileVecLiteral :: (MonadLeanCompile m) => [Arg DecidabilityBuiltin] -> m Code
 compileVecLiteral xs = case getExpr accessSpine xs of
   Just (VectorLitArgs _t _d ds) -> toVec (fmap explicit ds)
   Nothing -> developerError "Malformed type-checked vector literal"
 
--- | Compiles a list of expressions to Lean's `![a, b, c]` vector notation.
 toVec :: (MonadLeanCompile m) => [Arg DecidabilityBuiltin] -> m Code
 toVec xs = do
   compiled <- traverseArgs compileExpr xs
   return $ atom $ "![" <> concatWith (surround ", ") (fmap argExpr compiled) <> "]"
+

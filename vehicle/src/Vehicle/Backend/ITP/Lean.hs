@@ -498,8 +498,7 @@ compileBuiltin b args = case b of
 --------------------------------------------------------------------------------
 -- Rank-dependent tensor builtins
 
--- | The dimension argument a tensor builtin is applied at. By convention it is
--- the last non-explicit argument (e.g. `{ds} x y`, `{A} {d} {ds} t i`).
+
 builtinDims :: [Arg DecidabilityBuiltin] -> Maybe (Expr DecidabilityBuiltin)
 builtinDims args = case filter (not . isExplicit) args of
   [] -> Nothing
@@ -510,13 +509,7 @@ isNilDims = \case
   IDimNil -> True
   _ -> False
 
--- | Compiles tensor builtins whose Lean translation depends on the rank of the
--- tensors involved. Scalars (rank 0) are compiled to plain `ℝ`/`Bool` values, so
--- they use the ordinary operators; everything else uses the `Holor` library.
--- Returns 'Nothing' if the builtin should be compiled by 'compileBuiltin'.
---
--- Takes all the arguments (including inserted dimension arguments) and the
--- user-visible arguments.
+
 compileTensorBuiltin ::
   (MonadLeanCompile m) =>
   DecidabilityBuiltin ->
@@ -530,7 +523,6 @@ compileTensorBuiltin b allArgs userArgs = case b of
     Or -> whenTensor $ compileApplication "Holor.pointwiseOr" userArgs
     Not -> whenTensor $ compileApplication "Holor.pointwiseNot" userArgs
     Implies -> whenTensor $ compileNotationAndArgs NotAssociative functionApplicationPrecedence "Holor.pointwiseOr (Holor.pointwiseNot $0) $1" Nothing userArgs
-    -- Arithmetic (`+`, `-` and negation are provided by Mathlib's instances on `Holor`)
     Mul MulRatTensor -> whenTensor $ compileApplication "Holor.HadamardMul" userArgs
     Div DivRatTensor -> whenTensor $ compileApplication "Holor.pointwiseDiv" userArgs
     Min MinRatTensor -> whenTensor $ compileNotationAndArgs LeftAssociative (leanPrec 69) "$0 ⊓ $1" Nothing userArgs
@@ -538,16 +530,14 @@ compileTensorBuiltin b allArgs userArgs = case b of
     Pow PowRatTensor -> whenTensor $ compileApplication "Holor.pointwisePow" userArgs
     Log LogRatTensor -> whenTensor $ compileApplication "Holor.pointwiseLog" userArgs
     Exp ExpRatTensor -> whenTensor $ compileApplication "Holor.pointwiseExp" userArgs
-    -- Comparisons: `pointwise` dims non-empty and nothing reduced
     CompareRatTensor op -> case allArgs of
       (pointwiseDims : _) | not (isNilDims (argExpr pointwiseDims)) ->
         case decideIfPointwiseOrReductionComparison allArgs of
           Pointwise as -> Just $ compilePointwiseComparison op as
-          -- Reduced comparisons use the `LE`/`DecidableEq` instances on `Holor`,
-          -- which quantify over all elements.
+
           Reduced {} -> Nothing
       _ -> Nothing
-    -- Reductions: a reduction of a scalar is the scalar itself
+
     ReduceAndTensor -> reduction "Holor.reduceAnd"
     ReduceOrTensor -> reduction "Holor.reduceOr"
     ReduceAddRatTensor -> reduction "Holor.reduceAdd"

@@ -588,7 +588,7 @@ tsconfig.tsbuildinfo
 !/vehicle/lib
 .lake
 functionsneed.txt
-lean_test/WindController.lean
+lean_test/
 
 ################################################################################
 ## VSCode

@@ -49,7 +49,7 @@ data LeanOptions = LeanOptions
 currentPhase :: Doc ()
 currentPhase = "compilation to Lean"
 
-compileProgToLean :: (MonadCompile m) => Prog DecidabilityBuiltin -> LeanOptions -> m (Doc a)
+compileProgToLean :: (MonadBackend m) => Prog DecidabilityBuiltin -> LeanOptions -> m (Doc a)
 compileProgToLean prog options =
   logCompilerSection2 MinDetail currentPhase $ do
     programDoc <- runFreshNameBoundContextT $ compileProg options prog
@@ -190,7 +190,7 @@ insertNotationArgs rawOp as = concatWith (<>) <$> go rawOp
 -- Monad stack
 
 type MonadLeanCompile m =
-  ( MonadCompile m,
+  ( MonadBackend m,
     MonadNameContext m
   )
 
@@ -212,7 +212,7 @@ compileDecl _opts = \case
     TypeDecl binderCount -> Just <$> compileFunctionDecl "abbrev" n binderCount t e
     FunctionDecl binderCount Nothing -> Just <$> compileFunctionDecl "def" n binderCount t e
     FunctionDecl _ (Just AnnProperty) -> Just <$> compileProperty n e
-    FunctionDecl _ (Just AnnInstance {}) -> throwError $ UnimplementedFeature p "Compiling instances to Lean"
+    FunctionDecl _ (Just AnnInstance {}) -> throwError [UnimplementedFeature p "Compiling instances to Lean"]
     ProjectionDecl {} -> return Nothing
     TensorCoercionDecl binderCount -> Just <$> compileFunctionDecl "def" n binderCount t e
   DefRecord p n _ telescope fields _supports ->
@@ -243,7 +243,7 @@ compileRecordDecl ::
 compileRecordDecl p ident telescope fields = do
   if null telescope
     then return ()
-    else throwError $ UnimplementedFeature p "Compiling parameterised records to Lean"
+    else throwError [UnimplementedFeature p "Compiling parameterised records to Lean"]
   fs' <- traverseRecordFields compileExpr fields
   return $
     "structure"
@@ -617,7 +617,7 @@ compileQuantifierFunction :: (MonadLeanCompile m) => Quantifier -> [Arg Decidabi
 compileQuantifierFunction q args = case reverse args of
   (ExplicitArg _ (Lam _ binder body)) : _ -> compileTypeLevelQuantifier q [binder] body
   _ ->
-    compilerDeveloperError $
+    developerError $
       "compilation of quantifier" <+> quotePretty q <+> "with args" <+> prettyVerbose args <+> "to Lean unsupported"
 
 
@@ -633,7 +633,7 @@ compileQuantifierInList q args = case args of
           Exists -> "∃"
     return $ annotate loosest (quant <+> pretty (getBinderName binder) <+> "∈" <+> cList' <> "," <+> cBody)
   _ ->
-    compilerDeveloperError $
+    developerError $
       "compilation of list quantifier" <+> quotePretty q <+> "with args" <+> prettyVerbose args <+> "to Lean unsupported"
 
 compileTypeLevelQuantifier ::

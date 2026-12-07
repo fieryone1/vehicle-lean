@@ -131,11 +131,11 @@ writeVerificationQuery ::
   (MonadLogger m, MonadIO m, MonadStdIO m) =>
   QueryFormat ->
   FilePath ->
-  (QueryMetaData, QueryText) ->
+  (QueryAddress, QueryText) ->
   m ()
-writeVerificationQuery queryFormat verificationCache (queryMetaData, queryText) = do
+writeVerificationQuery queryFormat verificationCache (queryAddress, queryText) = do
   let queryOutputForm = queryOutputFormat queryFormat
-  let queryFilePath = calculateQueryFileName verificationCache (queryAddress queryMetaData)
+  let queryFilePath = calculateQueryFileName verificationCache queryAddress
   writeResultToFile (Just queryOutputForm) (Just queryFilePath) (pretty queryText)
 
 writePropertyResult ::
@@ -170,11 +170,11 @@ specificationCacheIndexFileName folder =
 propertyPlanFileName :: FilePath -> PropertyAddress -> FilePath
 propertyPlanFileName folder propertyAddress =
   folder
-    </> layoutAsString (pretty propertyAddress)
+    </> calculatePropertyFilePrefix propertyAddress
       <.> propertyVerificationPlanFileExtension
 
 propertyResultFileName :: FilePath -> PropertyAddress -> FilePath
 propertyResultFileName folder propertyAddress =
   folder
-    </> layoutAsString (pretty propertyAddress)
+    </> calculatePropertyFilePrefix propertyAddress
       <.> propertyVerificationResultFileExtension

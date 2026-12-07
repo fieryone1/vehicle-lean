@@ -28,7 +28,7 @@ import Vehicle.Prelude.Warning (CompileWarning (..))
 -- inferring the values of inferable parameters.
 expandResources ::
   forall m.
-  (MonadStdIO m, MonadCompile m) =>
+  (MonadStdIO m, MonadBackend m) =>
   Resources ->
   Prog Builtin ->
   m (Prog Builtin, NetworkContext, ResourcesIntegrityInfo, [MissingResource], [UninferableParameter])
@@ -41,7 +41,12 @@ expandResources resources prog =
     checkForUnusedResources unusedResources
 
     (finalProg, uninferableParameters) <- fillInInferableParametersInProg inferableParamCtx progWithoutResources
-    integrityInfo <- generateResourcesIntegrityInfo resources
+    integrityInfo <-
+      generateResourcesIntegrityInfo
+        (specification resources)
+        (Map.elems networkIntegrityInfo)
+        (Map.elems datasetIntegrityInfo)
+        (parameters resources)
     return (finalProg, networkCtx, integrityInfo, missingResources, uninferableParameters)
 
 mkFunctionDefFromResource ::
@@ -124,6 +129,9 @@ readNetwork p ident typ = do
   case maybeFile of
     Nothing -> return Nothing
     Just file -> do
+      -- We doen't currently use the contents of the network itself, but reading it
+      -- here both checks that it exists and generates its integrity hash.
+      _ <- readResourceFile (ident, p) Network file
       networkType <- checkNetwork (ident, p) typ file
       noteNetwork ident networkType
       return Nothing
@@ -132,7 +140,7 @@ readNetwork p ident typ = do
 -- 2nd pass - reading in resources
 
 fillInInferableParametersInProg ::
-  (MonadCompile m) =>
+  (MonadLogger m) =>
   InferableParameterContext ->
   Prog Builtin ->
   m (Prog Builtin, [UninferableParameter])
@@ -140,7 +148,7 @@ fillInInferableParametersInProg ctx prog =
   runWriterT (traverseDecls (fillInInferableParametersInDecl ctx) prog)
 
 fillInInferableParametersInDecl ::
-  (MonadCompile m, MonadWriter [UninferableParameter] m) =>
+  (MonadLogger m, MonadWriter [UninferableParameter] m) =>
   InferableParameterContext ->
   Decl Builtin ->
   m (Decl Builtin)

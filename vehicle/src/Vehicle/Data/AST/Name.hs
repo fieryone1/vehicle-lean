@@ -2,12 +2,14 @@ module Vehicle.Data.AST.Name where
 
 import Control.DeepSeq (NFData)
 import Data.Aeson (FromJSON (..), ToJSON (..), ToJSONKey)
+import Data.Char (isLower)
 import Data.Hashable (Hashable)
 import Data.List (intercalate)
 import Data.List.Split (splitOn)
 import Data.Serialize (Serialize)
 import Data.Serialize.Text ()
 import Data.Text (Text)
+import Data.Text qualified as Text
 import GHC.Generics (Generic)
 import Prettyprinter (Pretty (..), concatWith, dot, surround)
 
@@ -22,13 +24,8 @@ type Name = Text
 newtype ModulePath = ModulePath
   { path :: [String]
   }
-  deriving (Eq, Ord, Generic)
-
-instance NFData ModulePath
-
-instance Hashable ModulePath
-
-instance Serialize ModulePath
+  deriving stock (Eq, Ord, Generic)
+  deriving anyclass (NFData, Hashable, Serialize)
 
 instance Pretty ModulePath where
   pretty (ModulePath path) = concatWith (surround dot) (fmap pretty path)
@@ -52,22 +49,11 @@ data Identifier = Identifier
   { modulePath :: ModulePath,
     identifierName :: Name
   }
-  deriving (Eq, Ord, Show, Generic)
+  deriving stock (Eq, Ord, Show, Generic)
+  deriving anyclass (NFData, Hashable, ToJSON, FromJSON, ToJSONKey, Serialize)
 
 instance Pretty Identifier where
   pretty (Identifier m s) = pretty m <> dot <> pretty s
-
-instance NFData Identifier
-
-instance Hashable Identifier
-
-instance ToJSON Identifier
-
-instance FromJSON Identifier
-
-instance ToJSONKey Identifier
-
-instance Serialize Identifier
 
 class HasIdentifier a where
   identifierOf :: a -> Identifier
@@ -78,8 +64,15 @@ instance HasIdentifier Identifier where
 userModulePath :: ModulePath
 userModulePath = ModulePath ["User"]
 
+-- | The path of the module in the stdlib that contains its definitions.
+stdlibDefinitionsModulePath :: ModulePath
+stdlibDefinitionsModulePath = ModulePath ["Definitions"]
+
 stdlibIdentifier :: Name -> Identifier
-stdlibIdentifier = Identifier (ModulePath ["Definitions"])
+stdlibIdentifier = Identifier stdlibDefinitionsModulePath
+
+isStdlibIdent :: Identifier -> Bool
+isStdlibIdent ident = modulePath ident == stdlibDefinitionsModulePath
 
 isUserCode :: (HasIdentifier a) => a -> Bool
 isUserCode object = modulePath (identifierOf object) == userModulePath
@@ -98,3 +91,8 @@ instance HasName Identifier Name where
 
 instance HasName Name Name where
   nameOf = id
+
+nameStartsWithLowerCase :: Name -> Bool
+nameStartsWithLowerCase name = case Text.uncons name of
+  Just (c, _) -> isLower c
+  Nothing -> False

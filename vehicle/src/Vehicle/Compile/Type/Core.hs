@@ -3,15 +3,18 @@
 
 module Vehicle.Compile.Type.Core where
 
+import Data.List.NonEmpty (NonEmpty)
 import Data.Map (Map)
 import Data.Map qualified as Map
+import Data.Proxy (Proxy)
 import Data.Serialize (Serialize)
 import GHC.Generics (Generic)
 import Vehicle.Compile.Prelude
 import Vehicle.Compile.Type.Meta.Set (MetaSet)
 import Vehicle.Compile.Type.Meta.Set qualified as MetaSet
-import Vehicle.Data.Code.ForcedValue (ForcedValueWithMetas, GenericForcedValue (..), ThunkWithMetas, UnforcedSpineWithMetas)
+import Vehicle.Data.Code.ForcedValue (ForcedValueWithMetas, GenericForcedValue (..), ThunkWithMetas, UnforcedSpineWithMetas, UnforcedTypeWithMetas)
 import Vehicle.Data.Variable.Bound.Context.Generic.Core
+import Vehicle.Data.Variable.Bound.Context.Name.Core (NamedBoundCtx)
 
 --------------------------------------------------------------------------------
 -- Constraints
@@ -23,7 +26,7 @@ import Vehicle.Data.Variable.Bound.Context.Generic.Core
 -- | Denotes whether a constraint is blocked and if so what metas it is blocked
 -- on.
 newtype BlockingStatus = BlockingStatus (Maybe MetaSet)
-  deriving (Show)
+  deriving stock (Show)
 
 instance Pretty BlockingStatus where
   pretty (BlockingStatus status) = case status of
@@ -33,11 +36,11 @@ instance Pretty BlockingStatus where
 unknownBlockingStatus :: BlockingStatus
 unknownBlockingStatus = BlockingStatus Nothing
 
-isStillBlocked :: MetaSet -> BlockingStatus -> Bool
-isStillBlocked solvedMetas (BlockingStatus status) =
+isStillBlocked :: (MetaID -> Bool) -> BlockingStatus -> Bool
+isStillBlocked isSolved (BlockingStatus status) =
   -- If unknown then not blocked, otherwise blocked if none of the blocking
   -- metas are solved.
-  maybe False (MetaSet.disjoint solvedMetas) status
+  maybe False (not . any isSolved . MetaSet.toList) status
 
 --------------------------------------------------------------------------------
 -- Constraint contexts
@@ -45,7 +48,8 @@ isStillBlocked solvedMetas (BlockingStatus status) =
 newtype ConstraintID = ConstraintID
   { unConstraintID :: Int
   }
-  deriving (Show, Ord, Eq, Num)
+  deriving stock (Show, Ord, Eq)
+  deriving newtype (Num)
 
 instance Pretty ConstraintID where
   pretty (ConstraintID cid) = "#" <> pretty cid
@@ -61,7 +65,7 @@ data ConstraintContext builtin = ConstraintContext
     -- | The set of bound variables in scope at the point the constraint was generated.
     boundContext :: BoundCtx (Type builtin)
   }
-  deriving (Show)
+  deriving stock (Show)
 
 instance Pretty (ConstraintContext builtin) where
   pretty ctx = pretty (blockedBy ctx)
@@ -110,14 +114,14 @@ data ArgInsertionProblem builtin = ArgInsertionProblem
     uncheckedArgs :: [Arg builtin],
     contextRelevance :: Relevance
   }
-  deriving (Show)
+  deriving stock (Show)
 
 data ApplicationConstraint builtin = InferArgs
   { typeSolution :: MetaID,
     exprSolution :: MetaID,
     argInsertionProblem :: ArgInsertionProblem builtin
   }
-  deriving (Show)
+  deriving stock (Show)
 
 solutionSoFar :: ArgInsertionProblem builtin -> Expr builtin
 solutionSoFar ArgInsertionProblem {..} = normAppList originalFun (reverse checkedArgs)
@@ -135,7 +139,7 @@ data InstanceArgOrigin builtin = ArgOrigin
     checkedInstanceOpType :: Type builtin,
     checkedInstanceType :: Type builtin
   }
-  deriving (Show)
+  deriving stock (Show)
 
 data InstanceTypeRestrictionOrigin builtin = TypeRestrictionOrigin
   { freeEnv :: FreeCtx builtin,
@@ -143,12 +147,12 @@ data InstanceTypeRestrictionOrigin builtin = TypeRestrictionOrigin
     restrictedDeclSort :: Either RestrictedDecl RestrictedRecordField,
     restrictedDeclType :: Type builtin
   }
-  deriving (Show)
+  deriving stock (Show)
 
 data InstanceConstraintOrigin builtin
   = InstanceArgOrigin (InstanceArgOrigin builtin)
   | InstanceTypeRestrictionOrigin (InstanceTypeRestrictionOrigin builtin)
-  deriving (Show)
+  deriving stock (Show)
 
 type InstanceHead builtin = Either Identifier builtin
 
@@ -157,7 +161,7 @@ data InstanceGoal builtin = InstanceGoal
     goalHead :: InstanceHead builtin,
     goalSpine :: UnforcedSpineWithMetas builtin
   }
-  deriving (Show)
+  deriving stock (Show)
 
 goalExpr :: InstanceGoal builtin -> ForcedValueWithMetas builtin
 goalExpr InstanceGoal {..} =
@@ -170,9 +174,8 @@ data InstanceCandidate builtin = InstanceCandidate
     candidateSolution :: Expr builtin,
     candidatePriority :: Maybe InstancePriority
   }
-  deriving (Generic, Show)
-
-instance (Serialize builtin) => Serialize (InstanceCandidate builtin)
+  deriving stock (Generic, Show)
+  deriving anyclass (Serialize)
 
 findInstanceGoalHead :: Expr builtin -> Either (Expr builtin) (InstanceHead builtin)
 findInstanceGoalHead = \case
@@ -188,7 +191,8 @@ type instance
   WithContext (InstanceCandidate builtin) =
     Contextualised (InstanceCandidate builtin) (BoundCtx (Type builtin))
 
-type FailedInstanceCandidate builtin = (WithContext (InstanceCandidate builtin), UnAnnDoc)
+-- | A candidate that was rejected, along with the error that caused it to be rejected.
+type FailedInstanceCandidate builtin = (WithContext (InstanceCandidate builtin), TypingError builtin)
 
 type PossibleInstanceCandidate builtin = WithContext (InstanceCandidate builtin)
 
@@ -204,7 +208,7 @@ data InstanceConstraint builtin = Resolve
     instanceCandidateState :: Maybe (InstanceCandidateState builtin),
     instanceGoal :: InstanceGoal builtin
   }
-  deriving (Show)
+  deriving stock (Show)
 
 type instance
   WithContext (InstanceConstraint builtin) =
@@ -215,17 +219,14 @@ type InstanceConstraintInfo builtin =
     InstanceConstraintOrigin builtin
   )
 
-type InstanceSearchDepth = Int
-
 -- | Stores the list of instance candidates currently in scope.
 -- We use a HashMap rather than an ordinary Map as not all builtins may be
 -- totally ordered (e.g. PolarityBuiltin and LinearityBuiltin)
 newtype InstanceDatabase builtin = InstanceDatabase
   { instances :: Map (InstanceHead builtin) [InstanceCandidate builtin]
   }
-  deriving (Generic)
-
-instance (Ord builtin, Serialize builtin) => Serialize (InstanceDatabase builtin)
+  deriving stock (Generic)
+  deriving anyclass (Serialize)
 
 emptyInstanceDatabase :: (Ord builtin) => InstanceDatabase builtin
 emptyInstanceDatabase = InstanceDatabase mempty
@@ -248,16 +249,20 @@ insertInstanceIntoDatabase instanceHead instanceCandidate InstanceDatabase {..} 
 -- Unification constraints
 
 data CheckingExprType builtin = CheckingExpr
-  { checkedExpr :: Either (Maybe Name) (Expr builtin),
+  { -- | The bound context that the expression and both types live in.
+    -- This may be smaller than the context of the unification constraint,
+    -- as the solver extends the context when it goes under binders.
+    checkedExprCtx :: BoundCtx (Type builtin),
+    checkedExpr :: Either (Maybe Name) (Expr builtin),
     checkedExprExpectedType :: Type builtin,
     checkedExprActualType :: Expr builtin
   }
-  deriving (Show)
+  deriving stock (Show)
 
 data UnificationConstraintOrigin builtin
   = CheckingExprType (CheckingExprType builtin)
   | CheckingInstanceType (InstanceConstraintOrigin builtin)
-  deriving (Show)
+  deriving stock (Show)
 
 -- | A constraint representing that a pair of expressions should be equal
 data UnificationConstraint builtin
@@ -265,7 +270,7 @@ data UnificationConstraint builtin
       (UnificationConstraintOrigin builtin)
       (ThunkWithMetas builtin)
       (ThunkWithMetas builtin)
-  deriving (Show)
+  deriving stock (Show)
 
 type instance
   WithContext (UnificationConstraint builtin) =
@@ -281,7 +286,7 @@ data Constraint builtin
     InstanceConstraint (InstanceConstraint builtin)
   | -- | Represents an implicit/instance application argument insertion problem
     ApplicationConstraint (ApplicationConstraint builtin)
-  deriving (Show)
+  deriving stock (Show)
 
 type instance
   WithContext (Constraint builtin) =
@@ -293,11 +298,66 @@ blockConstraintOn ::
   Contextualised c (ConstraintContext builtin)
 blockConstraintOn (WithContext c ctx) metas = WithContext c (blockCtxOn metas ctx)
 
-isBlocked :: MetaSet -> ConstraintContext builtin -> Bool
-isBlocked solvedMetas ctx = isStillBlocked solvedMetas (blockedBy ctx)
+isBlocked :: (MetaID -> Bool) -> ConstraintContext builtin -> Bool
+isBlocked isSolved ctx = isStillBlocked isSolved (blockedBy ctx)
 
-constraintIsBlocked :: MetaSet -> Contextualised c (ConstraintContext builtin) -> Bool
-constraintIsBlocked solvedMetas c = isBlocked solvedMetas (contextOf c)
+constraintIsBlocked :: (MetaID -> Bool) -> Contextualised c (ConstraintContext builtin) -> Bool
+constraintIsBlocked isSolved c = isBlocked isSolved (contextOf c)
+
+--------------------------------------------------------------------------------
+-- Typing errors
+--------------------------------------------------------------------------------
+
+data MissingExplicitArgError builtin = MissingExplicitArgError
+  { _ctx :: NamedBoundCtx,
+    explicitBinder :: Binder builtin,
+    nonExplicitArg :: Arg builtin
+  }
+  deriving stock (Show)
+
+data RelevantUseOfIrrelevantVariableError builtin = RelevantUseOfIrrelevantVariableError
+  { _proxy :: Proxy builtin,
+    _provenance :: Provenance,
+    irrelevantVariableName :: Name
+  }
+  deriving stock (Show)
+
+data FunctionTypeMismatchError builtin = FunctionTypeMismatchError
+  { _ctx :: NamedBoundCtx,
+    originalFunction :: Expr builtin,
+    nonFunctionType :: Expr builtin,
+    currentUncheckedArgs :: [Arg builtin]
+  }
+  deriving stock (Show)
+
+data FailedUnificationConstraintsError builtin = FailedUnificationConstraintsError
+  { _freeCtx :: FreeCtx builtin,
+    failedConstraints :: NonEmpty (WithContext (UnificationConstraint builtin))
+  }
+  deriving stock (Show)
+
+data FailedInstanceConstraintError builtin = FailedInstanceConstraintError
+  { _freeCtx :: FreeCtx builtin,
+    failedConstraint :: WithContext (InstanceConstraint builtin),
+    exploredCandidates :: [FailedInstanceCandidate builtin]
+  }
+  deriving stock (Show)
+
+-- | Errors thrown during type-checking
+data TypingError builtin
+  = MissingExplicitArg (MissingExplicitArgError builtin)
+  | FunctionTypeMismatch (FunctionTypeMismatchError builtin)
+  | RelevantUseOfIrrelevantVariable (RelevantUseOfIrrelevantVariableError builtin)
+  | FailedUnificationConstraints (FailedUnificationConstraintsError builtin)
+  | FailedInstanceConstraint (FailedInstanceConstraintError builtin)
+  | FailedIndexConstraintTooBig (ConstraintContext builtin) Int Int
+  | FailedIndexConstraintUnknown (ConstraintContext builtin) (ThunkWithMetas builtin) (UnforcedTypeWithMetas builtin)
+  | UnsolvedConstraints (NonEmpty (WithContext (Constraint builtin)))
+  | UnsolvedMetas (Proxy builtin) (NonEmpty (MetaID, Provenance))
+  | InvalidInstanceHead DeclProvenance (Expr builtin)
+  | NonTypeClassInstanceHead (Proxy builtin) DeclProvenance Identifier
+  | QuantifiedIfCondition (ConstraintContext builtin)
+  deriving stock (Show)
 
 --------------------------------------------------------------------------------
 -- Restrictions on decl types
@@ -309,12 +369,12 @@ data RestrictedDecl
   | RestrictedProperty
   | RestrictedNetwork
   | RestrictedDataset
-  deriving (Show)
+  deriving stock (Show)
 
 data RestrictedRecordField
   = FieldTypeIsAllowed FieldName
   | FieldTypesMatch FieldName FieldName
-  deriving (Show)
+  deriving stock (Show)
 
 instance Pretty RestrictedRecordField where
   pretty = \case

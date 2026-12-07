@@ -52,7 +52,7 @@ import Vehicle.Verify.Specification.IO
 -- solver and outputs them. We need to output them as they are generated as
 -- otherwise storing all the queries can result in an out-of-memory errors.
 compileToQueries ::
-  (MonadStdIO m, MonadCompile m) =>
+  (MonadStdIO m, MonadBackend m) =>
   QueryFormat ->
   Prog Builtin ->
   Resources ->
@@ -68,8 +68,8 @@ compileToQueries queryFormat typedProg resources maybeVerificationFolder = do
   (resourceFreeProg, networkCtx, integrityInfo, missingResources, uninferableParameters) <-
     expandResources resources typedProg
   case (missingResources, uninferableParameters) of
-    (r : rs, _) -> throwError $ ResourcesNotProvided (r :| rs)
-    (_, r : rs) -> throwError $ InferableParametersUninferrable (r :| rs)
+    (r : rs, _) -> throwError [ResourcesNotProvided (r :| rs)]
+    (_, r : rs) -> throwError [InferableParametersUninferrable (r :| rs)]
     ([], []) -> return ()
 
   -- Create the global settings object
@@ -85,7 +85,8 @@ compileToQueries queryFormat typedProg resources maybeVerificationFolder = do
   properties <- compileProg settings resourceFreeProg
 
   -- Check that there were actually properties in the specification.
-  when (null properties) $ throwError NoPropertiesFound
+  when (null properties) $
+    throwError [NoPropertiesFound]
 
   -- Write out the folder
   case maybeVerificationFolder of
@@ -105,7 +106,7 @@ data CompilationSettings = CompilationSettings
   }
 
 compileProg ::
-  (MonadStdIO m, MonadCompile m) =>
+  (MonadStdIO m, MonadBackend m) =>
   CompilationSettings ->
   Prog Builtin ->
   m [(Name, MultiProperty PropertyAddress)]
@@ -114,7 +115,7 @@ compileProg settings (Main decls) =
     compileDecls settings decls
 
 compileDecls ::
-  (MonadStdIO m, MonadCompile m, MonadFreeContext Builtin m) =>
+  (MonadStdIO m, MonadBackend m, MonadFreeContext Builtin m) =>
   CompilationSettings ->
   [Decl Builtin] ->
   m [(Name, MultiProperty PropertyAddress)]
@@ -137,7 +138,7 @@ compileDecls settings = \case
       return $ maybeToList property ++ properties
 
 compilePropertyDecl ::
-  (MonadStdIO m, MonadCompile m, MonadFreeContext Builtin m) =>
+  (MonadStdIO m, MonadBackend m, MonadFreeContext Builtin m) =>
   CompilationSettings ->
   DeclProvenance ->
   Type Builtin ->
@@ -149,12 +150,12 @@ compilePropertyDecl settings prov typ body = do
   let normBody = Unforced emptyBoundEnv body
   errorOrResult <- traverseMultiProperty compilePropertyFn (nameOf prov) normType normBody
   case errorOrResult of
-    Left err -> throwError $ MultiPropertyTraveralError prov err
+    Left err -> throwError [MultiPropertyTraveralError prov err]
     Right result -> return result
 
 -- | Compiles an individual property of type `Bool`
 compileSingleProperty ::
-  (MonadStdIO m, MonadCompile m, MonadFreeContext Builtin m) =>
+  (MonadStdIO m, MonadBackend m, MonadFreeContext Builtin m) =>
   CompilationSettings ->
   DeclProvenance ->
   PropertyAddress ->
@@ -189,7 +190,7 @@ type MonadCompileQuery m =
   ( MonadPropertyStructure m,
     MonadSupply QueryID m,
     MonadStdIO m,
-    MonadError CompileError m
+    MonadError (NonEmpty BackendError) m
   )
 
 -- | Compiles the top-level structure of a property until it hits the first quantifier.
@@ -198,7 +199,7 @@ compileQueries ::
   forall m.
   (MonadCompileQuery m) =>
   Thunk Builtin ->
-  m (Property QueryMetaData)
+  m PropertyPlan
 compileQueries expr = do
   showTopLevelEntry expr
   forcedValue <- runFreshTensorBoundContextT $ forceAndRewriteTensor expr
@@ -252,7 +253,7 @@ compileQueries expr = do
   where
     unblock value = compileQueries =<< runFreshNameBoundContextT (unblockBoolExpr topLevelUnblockingActions (Forced value))
 
-compileAnd :: (MonadCompileQuery m) => TensorOp2Args (Thunk Builtin) -> m (Property QueryMetaData)
+compileAnd :: (MonadCompileQuery m) => TensorOp2Args (Thunk Builtin) -> m PropertyPlan
 compileAnd args@(TensorOp2Args _dims e1 e2) = do
   -- We need to evaluate here otherwise, we may end up compiling queries that are unnecessary
   maybeResult <- runFreshNameBoundContextT $ evalAnd args
@@ -260,7 +261,7 @@ compileAnd args@(TensorOp2Args _dims e1 e2) = do
     Unevaluable {} -> andTrivial andBoolExpr <$> compileQueries e1 <*> compileQueries e2
     Evaluated result -> compileQueries result
 
-compileOr :: (MonadCompileQuery m) => TensorOp2Args (Thunk Builtin) -> m (Property QueryMetaData)
+compileOr :: (MonadCompileQuery m) => TensorOp2Args (Thunk Builtin) -> m PropertyPlan
 compileOr args@(TensorOp2Args _dims e1 e2) = do
   -- We need to evaluate here otherwise, we may end up compiling queries that are unnecessary
   maybeResult <- runFreshNameBoundContextT $ evalOr args
@@ -271,15 +272,15 @@ compileOr args@(TensorOp2Args _dims e1 e2) = do
 compileNot ::
   (MonadCompileQuery m) =>
   TensorOp1Args (Thunk Builtin) ->
-  m (Property QueryMetaData)
+  m PropertyPlan
 compileNot args = do
   compileQueries =<< runFreshNameBoundContextT (lowerNot topLevelUnblockingActions args)
 
 compileQuantifiedQuerySet ::
-  (MonadPropertyStructure m, MonadSupply QueryID m, MonadStdIO m, MonadError CompileError m) =>
+  (MonadPropertyStructure m, MonadSupply QueryID m, MonadStdIO m, MonadError (NonEmpty BackendError) m) =>
   Bool ->
   Either (QuantifyRatTensorArgs (Thunk Builtin) (Closure Builtin)) (QuantifyRecordArgs (Thunk Builtin) (Closure Builtin)) ->
-  m (Property QueryMetaData)
+  m PropertyPlan
 compileQuantifiedQuerySet isPropertyNegated args =
   runFreshTensorBoundContextT $
     logCompilerSection2 MaxDetail "compilation of query set" $ do
@@ -291,9 +292,9 @@ compileQuantifiedQuerySet isPropertyNegated args =
 
 -- | We only need this because we can't evaluate networks in the compiler.
 compileUnquantifiedQuerySet ::
-  (MonadPropertyStructure m, MonadSupply QueryID m, MonadStdIO m, MonadError CompileError m) =>
+  (MonadPropertyStructure m, MonadSupply QueryID m, MonadStdIO m, MonadError (NonEmpty BackendError) m) =>
   Thunk Builtin ->
-  m (Property QueryMetaData)
+  m PropertyPlan
 compileUnquantifiedQuerySet value =
   runFreshTensorBoundContextT $ do
     let subsectionDoc = "compilation of set of unquantified queries:" <+> prettyFriendlyEmptyCtx value
@@ -302,19 +303,28 @@ compileUnquantifiedQuerySet value =
       compileQuerySetPartitions globalCtx False maybePartitions
 
 compileQuerySetPartitions ::
-  (MonadPropertyStructure m, MonadSupply QueryID m, MonadTensorBoundContext m, MonadStdIO m, MonadError CompileError m) =>
+  (MonadPropertyStructure m, MonadSupply QueryID m, MonadTensorBoundContext m, MonadStdIO m, MonadError (NonEmpty BackendError) m) =>
   GlobalCtx ->
   QuerySetNegationStatus ->
   MaybeTrivial Partitions ->
-  m (Property QueryMetaData)
+  m PropertyPlan
 compileQuerySetPartitions globalCtx isPropertyNegated maybePartitions = case maybePartitions of
   Trivial b -> return $ Trivial (b `xor` isPropertyNegated)
   NonTrivial partitions -> do
     propertyMetaData <- ask
-    maybeQueries <- runReaderT (compilePartitionsToQueries partitions) (propertyMetaData, globalCtx)
-    case maybeQueries of
-      Trivial b -> return $ Trivial b
-      NonTrivial queries -> return $ NonTrivial $ Query $ QuerySet isPropertyNegated queries
+    maybePartitionPlans <- runReaderT (compilePartitionsToQueries partitions) (propertyMetaData, globalCtx)
+    case maybePartitionPlans of
+      Trivial b -> return $ Trivial (b `xor` isPropertyNegated)
+      NonTrivial partitionPlans -> do
+        -- The variable context can no longer change at this point, so it can
+        -- be shared between all queries in the set.
+        vehicleVariableCtx <- getCompleteNamedCtx
+        let querySetVariables =
+              QuerySetVariables
+                { vehicleVariableCtx = vehicleVariableCtx,
+                  userVariables = userTensorVariables globalCtx
+                }
+        return $ NonTrivial $ Query $ QuerySetPlan isPropertyNegated querySetVariables partitionPlans
 
 topLevelUnblockingActions :: (Monad m) => UnblockingActions m
 topLevelUnblockingActions =
@@ -325,26 +335,26 @@ topLevelUnblockingActions =
     }
 
 handlePropertyCompileError ::
-  (MonadIO m, MonadCompile m) =>
+  (MonadIO m, MonadBackend m) =>
   CompilationSettings ->
   DeclProvenance ->
-  CompileError ->
+  NonEmpty BackendError ->
   m a
 handlePropertyCompileError CompilationSettings {..} declProv err = do
   let formatID = queryFormatID queryFormat
   throwError =<< case err of
-    UnsupportedNonLinearConstraint {} -> diagnoseNonLinearity formatID originalProg declProv
-    UnsupportedAlternatingQuantifiers {} -> diagnoseAlternatingQuantifiers formatID originalProg declProv
+    UnsupportedNonLinearConstraint _ _ Undiagnosed :| [] -> diagnoseNonLinearity formatID originalProg declProv
+    UnsupportedAlternatingQuantifiers _ _ Undiagnosed :| [] -> diagnoseAlternatingQuantifiers formatID originalProg declProv
     _ -> return err
 
-showTopLevelEntry :: (MonadCompile m) => Thunk Builtin -> m ()
+showTopLevelEntry :: (MonadLogger m) => Thunk Builtin -> m ()
 showTopLevelEntry v = do
   logDebugM MaxDetail $ do
     let vDoc = prettyFriendly (WithContext v emptyNamedCtx)
     return $ "top-elim-enter" <+> vDoc
   incrCallDepth
 
-showTopLevelExit :: (MonadCompile m) => MaybeTrivial a -> m (MaybeTrivial a)
+showTopLevelExit :: (MonadLogger m) => MaybeTrivial a -> m (MaybeTrivial a)
 showTopLevelExit v = do
   decrCallDepth
   logDebugM MaxDetail $ do

@@ -2,6 +2,125 @@
 
 ## Next release
 
+### Type-checker
+
+* Various major improvements to the readability of the error messages produced.
+
+* Fixed a bug where numeric literals could not be used as the exponent of `^`, e.g. `x ^ 2` previously failed to type-check with the error `'Real' is not equal to 'Real'`.
+
+### Loss backend
+
+* Gradient-based counter-example and witness search via `search` is now available for TensorFlow in `vehicle_lang.loss.tensorflow`, as well as the existing PyTorch implementation in `vehicle_lang.loss.pytorch`.
+
+* Fixed the implementation of plain records in the loss backend so that they now successfully compile.
+
+### Solver backend
+
+* The VNNLIB queries produced now use the standard-compliant `real` type instead of `Real`.
+
+* The error message for a `@dataset` whose dimensions are not constant now correctly refers to it as a `@dataset` rather than a `@parameter`.
+
+* The error message for network inputs that cannot be bounded has been rewritten to be clearer.
+
+* Fixed a bug where a query was passed to the solver even though the bounds on some of its network input elements were inconsistent (e.g. `0 <= x ! 0 <= 1 and x ! 0 >= 31`). Such queries are now correctly detected as unsatisfiable without calling the solver. Previously, Marabou could incorrectly return a witness or counter-example for them.
+
+### All ITP backends
+
+* Using a feature that is not yet supported by a particular ITP backend (e.g. `transpose` in Agda, `exp` in Rocq) now reports a user-facing error pointing to the offending expression, rather than crashing with an internal developer error.
+
+## v0.30.0
+
+### General
+
+* Removed support for building with GHC 9.2 and added support for building with GHC 9.14.
+
+* The compiler now correctly locks files when reading and writing from the standard library,
+  avoiding race conditions if multiple instances of the Vehicle compiler are called concurrently.
+
+* Vim syntax files are now available under `tools/vim`.
+
+### Command-line interface
+
+* **Breaking:** the short form of `--version` is now `-V` rather than `-v`, as `-v` clashed with the `--solver` option of `vehicle verify`.
+
+* The command-line interface now correctly handles Windows file paths that contain additional colons when parsing dataset and network filepaths.
+
+* Global options such as `--no-warnings` can now be placed anywhere on the command line interface, e.g. `vehicle verify --no-warnings -s spec.vcl ...` previously failed.
+
+* Improved auto-completion.
+
+### Language
+
+* You can now bind multiple variables with a single type, e.g. `forall (x y : Real) . ...` or `\(u v : Real) -> ...`.
+
+* Quantifiers and `if` expressions can now be used without brackets as the right-hand operand of `and`, `or` and `=>`,
+  e.g. `1 >= 0 and exists (x : Index 2) . x >= 0` and `x > 0 => if x > 1 then p else q`.
+  As before, the body of the quantifier (or the `else` branch of the `if`) extends as far to the right as possible.
+
+* The `else` branch of an `if` can now contain another `if`, a quantifier, a `let` or a lambda without brackets,
+  so `if`s can be chained, e.g. `if i == 0 then 1.0 else if i == 1 then 2.0 else 0.0`.
+
+### Type-checker
+
+* Optimised the type-checker so that it now runs 40% faster.
+
+* Improved various type-checker error messages to improve readability.
+
+* Fixed an internal error when the type of an argument of an unused declaration could not be inferred, e.g. `f x = 0`.
+
+### Loss backend
+
+* Fixed various bugs that sometimes occurred when a quantifier appeared inside the body of another quantifier,
+  e.g. `forall x . 0 <= x <= 1 => (exists z . f [x, z] ! 0 >= 0.5)`.
+
+* Fixed a bug that occured when constructing sequences for which some elements had gradients and others did not, e.g. `[1.0, x]`.
+
+* Fixed a bug that occured when one branch of an `if` had gradients and the other did not, e.g. `if c then x else 0.0`.
+
+* Fixed a bug that sometimes occured when constructing bounds involving multiple variables, e.g. `forall x y . x ! 0  < y`.
+
+### Solver backend
+
+* Optimised solver backend, reducing compilation time by ~40% and memory requirements by ~30% across the board.
+
+* Removed quadratic blow-up in compilation time and query-plan size when the same network is applied multiple times and for specs containing evaluable `if` statements.
+
+* Datasets are now only read from disk once during compilation, and the hashes used to check whether networks and datasets have been altered since verification are now computed from the same contents used during compilation. A network or dataset file that cannot be read is now reported with the location of its declaration in the specification.
+
+* The `.vcl-plan` files generated for large queries are about 70\% smaller.
+
+* The files generated for tensors of properties no longer contain the special character `!` in their names, e.g. `robust!0-query1.txt` is now `robust-0-query1.txt`.
+
+* Fixed bug where bounds over a variable used as input two networks weren't being
+  shared properly, e.g. `forall v . 0 <= v <= 1 => f v <= g v`.
+
+* Fixed rare bug where queries were sometimes generating more network applications than strictly needed.
+
+* Fixed bug where the indices of a property in a multi-dimensional tensor of properties were sometimes displayed in reverse order and in the names of the generated `.vcl-plan` files.
+
+* Fixed a bug where division by zero was performed even if under an `if` guard, e.g. `if x != 0 then 1/x else 1`.
+
+* Fixed two internal errors which occured when indexing into a vectors of natural numbers.
+
+* Fixed various internal errors which occured when performing complex combinations of indexing operations into vectors and tensors.
+
+* Fixed an internal error that occurred when a nested index quantifier bounded a network input using a value
+  obtained by further indexing into a higher-dimensional tensor, e.g. `forall i j . box ! i ! j ! 0 <= x ! i ! j <= 1`.
+
+### Python backend
+
+* Warnings generated by Vehicle are now printed to stderr when calling it via the Python bindings, rather than being silently discarded.
+
+### All ITP backends
+
+* The `vehicle export` command now allows you to pass dataset, parameter and network resources even if you are not going via a pre-existing verification cache.
+
+### Rocq backend
+
+* Fixed bug when compiling `let` expressions.
+
+## v0.29.0
+
 ### Language
 
 * Resource annotations are now parsed greedily, so that the following is now considered valid:
@@ -14,36 +133,34 @@
 
 ### Loss backend
 
-* Fixed error with assertions with intra-tensor dependencies e.g. `forall x . x ! 0 < x ! 1`.
-
-* Fixed error when a property contains a `let` binding, both inside a quantifier,
-  e.g. `forall x . let y = x in f [y] ! 0 >= 0.5`, and scoping over one,
-  e.g. `let c = 0.5 in forall x . f [x] ! 0 >= c`.
-
-* Fixed error where generated Python code sometimes had erroneous aliasing between variable names.
-
-* Fixed error that occurred when using `@parameter`s of type `Bool`.
-
 * Introduced gradient-based counter-example search for properties. This can be used via the
   the `search` function in Vehicle's Python API, currently only available for the PyTorch module
   (the same can be implemented for the TensorFlow module in future).
-
-* Fixed bug in training where the sampler searched for the worst example, not the best example. Training should be more effective now.
-
-* Fixed the default TensorFlow `Sampler` searching in the opposite direction to the PyTorch one.
-  Both now descend the function they are given, which is what approximates the worst case.
-
-* Fixed bug where samplers were not checking if a sampling domain was actually empty, e.g. `(1, -1)`, before running the underlying search procedure.
-
-* Fixed the default `Sampler` implementations returning `nan` when a quantified variable is
-  unbounded, e.g. `forall x . p x`. Starting points are now drawn from a finite region around the
-  bound that is finite, or around the origin when neither is.
 
 * Added the `unbounded_search_distance` parameter to `DefaultPyTorchSampler` and
   `DefaultTensorFlowSampler`, which sets how far along an unbounded dimension that region extends
   (default: 10.0). The region is also available to custom samplers as `starting_region` on
   `PyTorchSampler` and `TensorFlowSampler`.
 
+* Fixed bug in training where the sampler searched for the worst example, rather than the best example.
+  Training should be much more effective now!
+
+* Fixed bug preventing assertions with intra-tensor dependencies from being compiled e.g. `forall x . x ! 0 < x ! 1`.
+
+* Fixed bug where some properties containing a `let` binding could not be compiled.
+
+* Fixed bug where generated Python code sometimes had erroneous aliasing between variable names.
+
+* Fixed bug that occurred when using `@parameter`s of type `Bool`.
+
+* Fixed the default TensorFlow `Sampler` searching in the opposite direction to the PyTorch one.
+  Both now descend the function they are given, which is what approximates the worst case.
+
+* Fixed bug where samplers were not checking if a sampling domain was actually empty, e.g. `(1, -1)`, before running the underlying search procedure.
+
+* Fixed bug where default `Sampler` implementations were returning `nan` when a quantified variable was
+  unbounded, e.g. `forall x . p x`. Starting points are now drawn from a finite region around the
+  bound that is finite, or around the origin when neither is.
 
 ### Solver backend
 
@@ -51,7 +168,11 @@
 
 ### Agda backend
 
-* Fixed error where Agda library didn't type-check due to malformed transpose definition.
+* Added the missing rational tensor minimum and maximum reductions used by generated Agda specifications.
+
+* Made generated rational tensor division total, removing the unsatisfied `NonZero` instance requirement. As Agda rationals cannot represent Vehicle's infinities, division by zero uses the same finite zero fallback as empty extrema.
+
+* Fixed bug where Agda library didn't type-check due to malformed transpose definition.
 
 * Fixed bug where vector literals were compiled incorrectly, causing empty vectors to fail and multi-element vectors to lose elements.
 
@@ -59,27 +180,19 @@
 
 * Fixed bug where typed lambda and quantifier binders were generated with duplicate parentheses.
 
-* Fixed proposition-level natural equality and inequality generating invalid comparison operators.
+* Fixed bug where proposition-level natural equality and inequality were generating invalid comparison operators.
 
-* Fixed proposition-level comparisons between indices with different bounds by comparing their underlying natural-number values.
+* Fixed bug where proposition-level comparisons between indices with different sizes were being incorrectly generated.
 
-* Fixed proposition-level rational tensor equality and inequality generating undefined comparison operators.
+* Fixed bug where proposition-level rational tensor equality and inequality were generating undefined comparison operators.
 
-* Fixed generated natural-number comparisons conflicting with tensor comparison operators in scope.
+* Fixed bug where generated natural-number comparisons conflicted with tensor comparison operators in scope.
 
-* Fixed tensor literals being generated as functional vectors instead of tensors, including nested tensor literals.
+* Fixed bug where tensor literals were being generated as functional vectors instead of tensors, including nested tensor literals.
 
-* Added the missing rational tensor minimum and maximum reductions used by generated Agda specifications.
+* Fixed bug where generated applications were failing to parenthesize lambda and `let` expressions used in function position.
 
-* Fixed generated applications failing to parenthesize lambda and `let` expressions used in function position.
-
-* Fixed tensor lookups generating unparseable Agda when the tensor operand contains an infix expression.
-
-* Added golden-test actions and CI coverage that type-check the Vehicle Agda library and all enabled generated Agda specifications, and check verification-cache success and failure behavior.
-
-* Expanded Agda golden generation and semantic verification coverage to 19 additional feature fixtures, including differentiable logic and untyped declarations.
-
-* Made generated rational tensor division total, removing the unsatisfied `NonZero` instance requirement. As Agda rationals cannot represent Vehicle's infinities, division by zero uses the same finite zero fallback as empty extrema.
+* Fixed bug where tensor lookups were generating unparseable Agda when the tensor operand contains an infix expression.
 
 ### Python bindings
 

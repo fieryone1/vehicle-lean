@@ -1,1 +1,1 @@
-VERSION: str = "0.28.0"
+VERSION: str = "0.30.0"

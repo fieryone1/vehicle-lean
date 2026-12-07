@@ -1,5 +1,6 @@
 module Vehicle.Compile.Normalise.TypedValue where
 
+import Data.List.NonEmpty (NonEmpty (..))
 import GHC.Stack (HasCallStack)
 import Vehicle.Compile.Normalise.Builtin (getDims)
 import Vehicle.Compile.Normalise.Core
@@ -205,6 +206,7 @@ data NatValue
   | VNatIf (IfArgs (Thunk Builtin))
   | VNatAdd (Op2Args (Thunk Builtin))
   | VNatMul (Op2Args (Thunk Builtin))
+  | VNatAtVector (AtVectorArgs (Thunk Builtin))
   | VNatParameter Identifier
 
 builtinToNatValue :: Builtin -> UnforcedSpine Builtin -> NatValue
@@ -213,6 +215,7 @@ builtinToNatValue b spine = case VBuiltin b spine of
   (getExpr accessIf -> Just args) -> VNatIf args
   (getExpr accessAddNat -> Just args) -> VNatAdd args
   (getExpr accessMulNat -> Just args) -> VNatMul args
+  (getExpr accessAtVector -> Just args) -> VNatAtVector args
   _ -> developerError $ "ill-typed Nat expression:" <+> pretty b <+> prettyVerbose spine
 
 toNatValue :: ForcedValue Builtin -> NatValue
@@ -464,10 +467,10 @@ etaReduceTensor typ dim dims tensor = do
 
 getTensorRecordShape ::
   (MonadFreeContext Builtin m, MonadNameContext m, NormalisableBuiltin Builtin) =>
-  GenericRecordFields (Expr Builtin) ->
+  NonEmpty (Name, Expr Builtin) ->
   m TensorShape
 getTensorRecordShape [] = developerError "@tensor record should not have empty fields"
-getTensorRecordShape fields@((_n, typ) : _fs) = do
+getTensorRecordShape fields@((_n, typ) :| _) = do
   value <- forceThunk $ Unforced emptyBoundEnv typ
   case toTypeValue value of
     VTensorType _ dims -> do

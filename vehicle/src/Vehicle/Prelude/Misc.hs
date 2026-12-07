@@ -25,22 +25,23 @@ import Data.List.NonEmpty qualified as NonEmpty
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Maybe (listToMaybe, mapMaybe)
+import Data.Sequence (Seq)
+import Data.Sequence qualified as Seq
 import Data.Serialize as Serialize (Get, Putter, Serialize (..), getListOf, putListOf)
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Data.These (These (..))
 import GHC.Generics (Generic)
 import Numeric (readFloat, readSigned)
 import System.Console.ANSI
 import Text.EditDistance (defaultEditCosts, levenshteinDistance)
 import Vehicle.Data.AST.Name (HasName, Name, nameOf)
 import Vehicle.Prelude.Error (developerError)
-import Vehicle.Prelude.Prettyprinter (Doc, Pretty (pretty))
+import Vehicle.Prelude.Prettyprinter (Doc, Pretty (pretty), (<+>))
 
 data VehicleLang = External | Internal
-  deriving (Show)
+  deriving stock (Show)
 
 -- | A textual representation of a Vehicle module.
 type ModuleText = Text
@@ -213,19 +214,20 @@ findAndDeleteElem p = go id
 traverseAndPair :: (Applicative m, Traversable f) => (a -> m b) -> f a -> m (f (a, b))
 traverseAndPair f = traverse (\x -> (x,) <$> f x)
 
+-- | Finds and removes the first element satisfying the predicate,
+-- preserving the order of the remaining elements.
+findAndDeleteSeqElem :: (a -> Bool) -> Seq a -> Maybe (a, Seq a)
+findAndDeleteSeqElem p xs = do
+  i <- Seq.findIndexL p xs
+  x <- Seq.lookup i xs
+  return (x, Seq.deleteAt i xs)
+
 -- | Used to distinguish between inputs and outputs of neural networks.
 data InputOrOutput
   = Input
   | Output
-  deriving (Show, Eq, Ord, Generic)
-
-instance NFData InputOrOutput
-
-instance ToJSON InputOrOutput
-
-instance FromJSON InputOrOutput
-
-instance Hashable InputOrOutput
+  deriving stock (Show, Eq, Ord, Generic)
+  deriving anyclass (NFData, ToJSON, FromJSON, Hashable)
 
 instance Pretty InputOrOutput where
   pretty = \case
@@ -322,13 +324,6 @@ eitherM f g = \case
   Left x -> f x
   Right y -> g y
 
-theseErrors :: (a -> b -> c) -> Either e1 a -> Either e2 b -> Either (These e1 e2) c
-theseErrors f v1 v2 = case (v1, v2) of
-  (Left e1, Left e2) -> Left $ These e1 e2
-  (Left e1, Right {}) -> Left $ This e1
-  (Right {}, Left e2) -> Left $ That e2
-  (Right r1, Right r2) -> Right $ f r1 r2
-
 localState :: (MonadState s m) => (s -> s) -> m a -> m a
 localState f action = do
   originalState <- State.get
@@ -350,6 +345,17 @@ foldrM1 f (x :| z : xs) = do
   y <- foldrM1 f (z :| xs)
   f x y
 
+-- | Inclusive list slice
+slice :: [a] -> Int -> Int -> [a]
+slice xs from to = take (to - from + 1) (drop from xs)
+
+mapHead :: (a -> a) -> NonEmpty a -> NonEmpty a
+mapHead f (x :| xs) = f x :| xs
+
+mapTail :: (a -> a) -> NonEmpty a -> NonEmpty a
+mapTail f (x :| []) = f x :| []
+mapTail f (x :| (y : ys)) = x :| (NonEmpty.toList $ mapTail f (y :| ys))
+
 --------------------------------------------------------------------------------
 -- Constants
 
@@ -364,14 +370,14 @@ readRat str = case readFloat (Text.unpack str) of
 --------------------------------------------------------------------------------
 -- Spelling
 
-mispellingsSortedByLikelihood :: (HasName object Name) => object -> [object] -> [object]
-mispellingsSortedByLikelihood symbol possibilities = do
-  let scoredPossibilities = mapMaybe (symbol `isMispellingOf`) possibilities
+misspellingsSortedByLikelihood :: (HasName object Name) => object -> [object] -> [object]
+misspellingsSortedByLikelihood symbol possibilities = do
+  let scoredPossibilities = mapMaybe (symbol `isMisspellingOf`) possibilities
   let finalPossibilities = sortOn snd scoredPossibilities
   fmap fst finalPossibilities
 
-isMispellingOf :: (HasName object Name) => object -> object -> Maybe (object, Int)
-isMispellingOf symbol possibility = do
+isMisspellingOf :: (HasName object Name) => object -> object -> Maybe (object, Int)
+isMisspellingOf symbol possibility = do
   let fieldName = Text.unpack $ nameOf symbol
   let distance = levenshteinDistance defaultEditCosts fieldName (Text.unpack $ nameOf possibility)
   if distance <= length fieldName `div` 2
@@ -394,3 +400,8 @@ getNonEmptyListOf m = do
 
 putNonEmptyListOf :: Putter a -> Putter (NonEmpty a)
 putNonEmptyListOf pa = Serialize.putListOf pa . NonEmpty.toList
+
+-- | Displays a number of objects, e.g. `numberOf 2 "element"` is
+-- `2 elements`.
+numberOf :: Int -> Doc a -> Doc a
+numberOf n object = pretty n <+> object <> (if n == 1 then "" else "s")

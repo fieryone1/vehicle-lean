@@ -589,3 +589,9 @@ tsconfig.tsbuildinfo
 .lake
 functionsneed.txt
 lean_test/WindController.lean
+
+################################################################################
+## VSCode
+################################################################################
+
+.vscode/settings.json

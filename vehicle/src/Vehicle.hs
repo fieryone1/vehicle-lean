@@ -7,11 +7,12 @@ where
 
 import Control.Exception (Exception (..), Handler (..), SomeException (..), catches, handle, throwIO)
 import Control.Monad.IO.Class (MonadIO (liftIO))
+import Data.List (nub)
 import Data.Maybe (fromMaybe)
 import Data.Text qualified as Text (pack)
 import Data.Text.IO qualified as TextIO (hPutStrLn)
 import GHC.IO.Encoding (setLocaleEncoding)
-import Options.Applicative (ParserInfo, ParserResult (CompletionInvoked, Failure, Success), defaultPrefs, execCompletion, execParserPure, renderFailure)
+import Options.Applicative (ParserInfo, ParserResult (CompletionInvoked, Failure, Success), execCompletion, execParserPure, renderFailure)
 import System.Directory (createDirectoryIfMissing)
 import System.Environment (getProgName)
 import System.Exit (ExitCode (..), exitFailure, exitSuccess, exitWith)
@@ -23,7 +24,7 @@ import System.IO
     utf8,
     withFile,
   )
-import Vehicle.CommandLine (GlobalOptions (..), ModeOptions (..), Options (..), commandLineOptionsParserInfo)
+import Vehicle.CommandLine (GlobalOptions (..), ModeOptions (..), Options (..), commandLineOptionsParserInfo, commandLineParserPrefs)
 import Vehicle.Compile (compile)
 import Vehicle.Export (export)
 import Vehicle.LSP (runLSP)
@@ -63,7 +64,7 @@ runVehicle Options {..} = do
     flip catches [Handler rethrowExitCode, Handler uncaughtException] $ do
       -- Handle --version
       if version globalOptions
-        then writeStdoutLn (Text.pack preciseVehicleVersion)
+        then writeStdoutLn . Text.pack =<< getPreciseVehicleVersion
         else case modeOptions of
           Nothing ->
             fatalError
@@ -75,7 +76,7 @@ runVehicle Options {..} = do
             Validate options -> validate logSettings outputAsJson options
             Export options -> export logSettings outputAsJson options
             List options -> list logSettings outputAsJson options
-            LSP options -> runLSP options
+            LSP options -> runLSP logSettings options
             where
               outputAsJson = outputAsJSON globalOptions
 
@@ -99,7 +100,7 @@ withLogger GlobalOptions {logFile, loggingTarget, loggingLevel, noWarnings} acti
 
 execParserWithArgs :: (MonadStdIO m) => ParserInfo a -> [String] -> m a
 execParserWithArgs parserInfo args =
-  handleParseResult (execParserPure defaultPrefs parserInfo args)
+  handleParseResult (execParserPure commandLineParserPrefs parserInfo args)
 
 handleExitCode :: (MonadIO m) => ExitCode -> m Int
 handleExitCode = return . fromExitCode
@@ -121,5 +122,7 @@ handleParseResult (Failure failure) = do
 handleParseResult (CompletionInvoked compl) = do
   progn <- liftIO getProgName
   msg <- liftIO $ execCompletion compl progn
-  VIO.programOutput (pretty msg)
+  -- Written directly rather than pretty-printed, as the shell parses the
+  -- output and this not used by the Python bindings.
+  writeStdout (Text.pack $ unlines $ nub $ lines msg)
   liftIO exitSuccess

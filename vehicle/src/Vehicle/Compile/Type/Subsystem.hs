@@ -10,7 +10,10 @@ where
 
 import Control.Monad.Except (MonadError (..), runExcept, runExceptT)
 import Control.Monad.IO.Class (MonadIO)
+import Control.Monad.Trans (lift)
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NonEmpty
+import Data.Proxy (Proxy (..))
 import Data.Set (Set)
 import Data.Set qualified as Set
 import Data.Text (Text)
@@ -45,14 +48,15 @@ import Vehicle.Data.Builtin.Polarity (PolarityBuiltin)
 import Vehicle.Data.Builtin.Polarity.Type ()
 import Vehicle.Data.Builtin.Standard
 import Vehicle.Data.Code.ModuleInterface (ImportedModuleContext, ModuleInterface (..), emptyModuleScopingInterface, emptyModuleTypingInterface)
-import Vehicle.Libraries.StandardLibrary (standardLibraryBuiltinModulePath, standardLibraryInstanceOps)
+import Vehicle.Data.Variable.Free.Context (FreeContextT, MonadFreeContext (..), addDeclToContext, runFreshFreeContextT)
+import Vehicle.Libraries.Stdlib (hasQuantifierIdent, stdlibBuiltinModulePath, stdlibInstanceOps)
 import Vehicle.Syntax.Parse (parseExternalModule)
 
 polarityTypeCheck ::
-  (MonadIO m, MonadCompile m) =>
+  (MonadIO m, MonadLogger m) =>
   Prog Builtin ->
   Set Identifier ->
-  m (Either CompileError (Prog PolarityBuiltin))
+  m (Either (NonEmpty FrontendError) (Prog PolarityBuiltin))
 polarityTypeCheck prog declarationsToCompile = do
   let keepUnused = if Set.null declarationsToCompile then isUserCode else (\d -> identifierOf d `Set.member` declarationsToCompile)
   monomorphisedProg <- monomorphise prog keepUnused
@@ -62,10 +66,10 @@ polarityTypeCheck prog declarationsToCompile = do
   typeCheckWithSubsystem PolarityTypes emptyInstanceDatabase instanceFreeProg
 
 linearityTypeCheck ::
-  (MonadIO m, MonadCompile m) =>
+  (MonadIO m, MonadLogger m) =>
   Prog Builtin ->
   Set Identifier ->
-  m (Either CompileError (Prog LinearityBuiltin))
+  m (Either (NonEmpty FrontendError) (Prog LinearityBuiltin))
 linearityTypeCheck prog declarationsToCompile = do
   let keepUnused = if Set.null declarationsToCompile then isUserCode else (\d -> identifierOf d `Set.member` declarationsToCompile)
   monomorphisedProg <- monomorphise prog keepUnused
@@ -75,21 +79,41 @@ linearityTypeCheck prog declarationsToCompile = do
   typeCheckWithSubsystem LinearityTypes emptyInstanceDatabase instanceFreeProg
 
 decidabilityTypeCheck ::
-  (MonadIO m, MonadCompile m) =>
+  (MonadIO m, MonadLogger m) =>
   Prog Builtin ->
   m (Prog DecidabilityBuiltin)
 decidabilityTypeCheck prog = do
-  prunedProg <- pruneUnusedDeclarations isUserCode prog
+  -- Quantifier instances (e.g. those generated for `@tensor` records) are
+  -- not used as roots: by this point they have been inlined, and they cannot be
+  -- typed in the decidability system as `HasQuantifier` fixes their result type
+  -- to `Bool` whereas quantifiers over infinite domains are typed as `Prop`.
+  -- See #1418.
+  --
+  -- Tensor coercions (generated for `@tensor` records) are also not used as
+  -- roots, as they are only ever inserted by the loss and solver backends and
+  -- so are never needed in the output of the ITP backends.
+  let isRoot d = isUserCode d && not (isQuantifierInstance d) && not (isTensorCoercionDecl d)
+  prunedProg <- pruneUnusedDeclarations isRoot prog
   errorOrDecProg <- typeCheckWithSubsystem DecidabilityTypes decidabilityBuiltinInstances prunedProg
   decProg <- case errorOrDecProg of
-    Left err -> developerError $ errorInSubsystemMessage "determine the decidability of the program for export to ITP" err
+    Left errs -> do
+      developerError $
+        errorInSubsystemMessage
+          "determine the decidability of the program for export to ITP"
+          errs
     Right decProg -> return decProg
 
   monoDecProg <- monomorphise decProg isUserCode
   resolveInstanceArgumentsAndCasts monoDecProg
 
+-- | Whether the declaration is an instance of the `HasQuantifier` type-class.
+isQuantifierInstance :: Decl Builtin -> Bool
+isQuantifierInstance = \case
+  DefFunction _ _ _ (App (FreeVar _ ident) _) _ -> ident == hasQuantifierIdent
+  _ -> False
+
 gradientTypeCheck ::
-  (MonadCompile m, TypableBuiltin (LossBuiltin mode)) =>
+  (MonadLogger m, TypableBuiltin (LossBuiltin mode)) =>
   LossMode ->
   Identifier ->
   Prog Builtin ->
@@ -97,7 +121,11 @@ gradientTypeCheck ::
 gradientTypeCheck lossMode differentiableLogic prog = do
   errorOrGradProg <- typeCheckWithSubsystem GradientCarryingTypes (lossBuiltinInstances lossMode differentiableLogic) prog
   gradProg <- case errorOrGradProg of
-    Left err -> developerError $ errorInSubsystemMessage "determining the parts of the program with gradients for export to a loss function" err
+    Left errs ->
+      developerError $
+        errorInSubsystemMessage
+          "determining the parts of the program with gradients for export to a loss function"
+          errs
     Right gradProg -> return gradProg
 
   let isGradientType = \case
@@ -114,33 +142,33 @@ gradientTypeCheck lossMode differentiableLogic prog = do
   resolveInstanceArgumentsAndCasts monoDecProg
 
 typeCheckWithSubsystem ::
-  (MonadCompile m, HasTypeSystem builtin) =>
+  (MonadLogger m, HasTypeSystem builtin) =>
   SecondaryTypeSystem ->
   InstanceDatabase builtin ->
   Prog Builtin ->
-  m (Either CompileError (Prog builtin))
+  m (Either (NonEmpty FrontendError) (Prog builtin))
 typeCheckWithSubsystem typingSystem instanceCandidates prog = do
   callDepth <- getCallDepth
   logCompilerSection2 MinDetail ("typing using" <+> quotePretty typingSystem <+> "type subsystem") $ do
     logCompilerPass TypingSubsystem $ do
       builtinModuleCtx <- loadTypeSystemBuiltins typingSystem instanceCandidates
-      errorOrResult <- runExceptT $ typeCheckModuleDecls userModulePath instanceCandidates builtinModuleCtx (programDeclarations prog)
+      errorsOrResult <- runExceptT $ typeCheckModuleDecls userModulePath instanceCandidates builtinModuleCtx (programDeclarations prog)
       -- Need to reset the call depth explicitly as type-checking may have errored.
       setCallDepth (callDepth + 1)
-      return $ case errorOrResult of
+      return $ case errorsOrResult of
         Left err -> Left err
         Right (decls, _, _) -> Right $ Main decls
 
 loadTypeSystemBuiltins ::
-  (MonadCompile m, HasTypeSystem builtin) =>
+  (MonadLogger m, HasTypeSystem builtin) =>
   SecondaryTypeSystem ->
   InstanceDatabase builtin ->
   m (ImportedModuleContext builtin)
 loadTypeSystemBuiltins typeSystem _instanceCandidates = do
   -- Locate the builtin module file
-  let builtinModulePath = standardLibraryBuiltinModulePath (Just typeSystem)
-  -- standardLibraryPath <- getLibraryPath standardLibraryName
-  -- let builtinModuleFile = calculateModuleFilePath standardLibraryPath builtinModulePath
+  let builtinModulePath = stdlibBuiltinModulePath (Just typeSystem)
+  -- stdlibPath <- getLibraryPath stdlibName
+  -- let builtinModuleFile = calculateModuleFilePath stdlibPath builtinModulePath
 
   -- Parse the builtin file
   -- builtinModuleText <- readSpecification builtinModuleFile
@@ -164,19 +192,30 @@ loadTypeSystemBuiltins typeSystem _instanceCandidates = do
 
 resolveInstanceArgumentsAndCasts ::
   forall m builtin.
-  (MonadCompile m, Forced.NormalisableBuiltin builtin, BuiltinHasListLiterals builtin, Show builtin) =>
+  (MonadLogger m, Forced.NormalisableBuiltin builtin, BuiltinHasListLiterals builtin, Show builtin) =>
   Prog builtin ->
   m (Prog builtin)
-resolveInstanceArgumentsAndCasts prog =
+resolveInstanceArgumentsAndCasts (Main decls) =
   logCompilerSection2 MidDetail "resolution of instance arguments and casts" $ do
-    prog' <- flip traverseDecls prog $ \decl -> do
-      decl1 <- traverse (traverseBuiltinsM removeBuiltinInstances) decl
-      decl2 <- traverse (traverseBuiltinsM removeCasts) decl1
-      decl3 <- traverse (traverseFreeVarsM (\_b r -> r) removeExternalInstances) decl2
-      return decl3
+    resolvedDecls <- runFreshFreeContextT (Proxy @builtin) (resolveDecls decls)
+    let prog' = Main resolvedDecls
     logDebug MidDetail $ "Result:" <> lineIndent (prettyExternal prog')
     return prog'
   where
+    -- Declarations are processed in dependency order, and each resolved
+    -- declaration is added to the free context so that references to
+    -- instance declarations in later declarations can be unfolded.
+    resolveDecls :: [Decl builtin] -> FreeContextT builtin m [Decl builtin]
+    resolveDecls = \case
+      [] -> return []
+      decl : ds -> do
+        decl1 <- lift $ traverse (traverseBuiltinsM removeBuiltinInstances) decl
+        decl2 <- lift $ traverse (traverseBuiltinsM removeCasts) decl1
+        decl3 <- traverse (traverseFreeVarsM (\_b r -> r) removeExternalInstances) decl2
+        decl4 <- traverse removeInstanceProjections decl3
+        ds' <- addDeclToContext decl4 $ resolveDecls ds
+        return (decl4 : ds')
+
     removeBuiltinInstances :: BuiltinUpdate m builtin builtin
     removeBuiltinInstances p b args
       | Forced.isTypeClassOp b = do
@@ -197,12 +236,13 @@ resolveInstanceArgumentsAndCasts prog =
       Just f -> f args
       Nothing -> return $ normAppList (Builtin p b) args
 
-    removeExternalInstances :: FreeVarUpdate m builtin
+    removeExternalInstances :: FreeVarUpdate (FreeContextT builtin m) builtin
     removeExternalInstances recGo p ident args
-      | Set.member ident standardLibraryInstanceOps = do
+      | Set.member ident stdlibInstanceOps = do
           args' <- traverseArgs recGo args
           (inst, remainingArgs) <- findInstanceArg ident args'
-          case inst of
+          unfoldedInst <- unfoldInstance inst
+          case unfoldedInst of
             Record _ _ fields -> do
               let solution = lookupRecordField fields (FieldName p (nameOf ident))
               -- Replace the provenance of the final solution with the provenance of where the
@@ -210,16 +250,91 @@ resolveInstanceArgumentsAndCasts prog =
               -- properly for the polarity and linearity types, otherwise the provenance ends
               -- up empty as the candidates are constructed independently.
               let newSolution = replaceProvenance p solution
-              let finalValue = normAppList newSolution remainingArgs
+              -- Beta-reduce the solution, as otherwise methods of generated instances
+              -- (e.g. record comparisons) leave lambda redexes that the type subsystems
+              -- cannot infer the type of.
+              let finalValue = substArgs newSolution remainingArgs
               return finalValue
             _ -> developerError "Malformed standard instance argument"
       | otherwise = do
           args' <- traverseArgs recGo args
           return $ normAppList (FreeVar p ident) args'
 
+-- | Reduces projections out of instance declarations, e.g. `inst.leTC x y`.
+-- These arise when an instance that is parameterised by other instances (e.g.
+-- the generated comparison instances for records) is inlined, as its body
+-- projects the methods out of its instance arguments.
+removeInstanceProjections ::
+  forall builtin m.
+  (MonadFreeContext builtin m) =>
+  Expr builtin ->
+  m (Expr builtin)
+removeInstanceProjections = go
+  where
+    go :: Expr builtin -> m (Expr builtin)
+    go expr = case expr of
+      RecordProj p t r field -> do
+        t' <- go t
+        r' <- go r
+        reduceProjection p t' r' field []
+      App (RecordProj p t r field) args -> do
+        t' <- go t
+        r' <- go r
+        args' <- traverse (traverse go) args
+        reduceProjection p t' r' field (NonEmpty.toList args')
+      App fun args -> App <$> go fun <*> traverse (traverse go) args
+      Pi p binder res -> Pi p <$> traverse go binder <*> go res
+      Lam p binder body -> Lam p <$> traverse go binder <*> go body
+      Let p bound binder body -> Let p <$> go bound <*> traverse go binder <*> go body
+      Record p t fs -> Record p <$> go t <*> traverseRecordFields go fs
+      BoundVar {} -> return expr
+      FreeVar {} -> return expr
+      Universe {} -> return expr
+      Meta {} -> return expr
+      Hole {} -> return expr
+      Builtin {} -> return expr
+
+    reduceProjection p t r field args = do
+      let unreduced = normAppList (RecordProj p t r field) args
+      isInstanceRef <- isInstanceReference r
+      if not isInstanceRef
+        then return unreduced
+        else do
+          unfoldedInst <- unfoldInstance r
+          case unfoldedInst of
+            Record _ _ fields -> do
+              let solution = replaceProvenance p (lookupRecordField fields field)
+              return $ substArgs solution args
+            _ -> return unreduced
+
+    isInstanceReference :: Expr builtin -> m Bool
+    isInstanceReference e = case toHead e of
+      (FreeVar _ ident, _) -> do
+        -- Not every free variable is guaranteed to be in the context
+        -- (e.g. in the loss backend), so we can't use `getDeclEntry` here.
+        freeCtx <- getFreeCtx (Proxy @builtin)
+        return $ maybe False isInstanceDecl (lookupInFreeCtxMaybe ident freeCtx)
+      _ -> return False
+
+-- | Solved instance arguments are references to instance declarations.
+-- This unfolds such a reference to the definition of the instance.
+unfoldInstance ::
+  forall builtin m.
+  (MonadFreeContext builtin m) =>
+  Expr builtin ->
+  m (Expr builtin)
+unfoldInstance inst = case toHead inst of
+  (FreeVar _ instIdent, instArgs) -> do
+    decl <- getDeclEntry (Proxy @builtin) instIdent
+    case decl of
+      DefFunction _ _ _ _ definition ->
+        unfoldInstance (substArgs definition instArgs)
+      _ -> return inst
+  _ -> return inst
+
 removeImplicitArgs ::
   forall m builtin.
-  (MonadCompile m, PrintableBuiltin builtin) =>
+  (MonadLogger m, PrintableBuiltin builtin) =>
   Prog builtin ->
   m (Prog builtin)
 removeImplicitArgs prog =
@@ -247,10 +362,10 @@ removeImplicitArgs prog =
       Record p ident fields -> Record p ident <$> traverseRecordFields go fields
       RecordProj p recordType record field -> RecordProj p <$> go recordType <*> go record <*> pure field
 
-parseModuleText :: (MonadCompile m) => ParseLocation -> Text -> m (S.Module Builtin)
+parseModuleText :: (MonadFrontend m) => ParseLocation -> Text -> m (S.Module Builtin)
 parseModuleText location txt = do
   case runExcept (readAndParseModule location txt) of
-    Left err -> throwError $ ParseError location err
+    Left err -> throwError [ParseError location err]
     Right modul -> return modul
 
 readAndParseModule :: (MonadError ParseError m) => ParseLocation -> Text -> m (S.Module Builtin)

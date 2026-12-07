@@ -1,30 +1,36 @@
 module Vehicle.Compile.Print.Error
-  ( formatCompileError,
-    prettyCompileError,
-    logCompileError,
+  ( FormattableError (..),
+    prettyCompileErrors,
+    logCompileErrors,
     multipleNetworkErrorMessages,
     errorInSubsystemMessage,
   )
 where
 
+import Control.Monad (forM_)
 import Control.Monad.Except (ExceptT, runExceptT)
-import Control.Monad.Identity (Identity)
+import Control.Monad.Identity (Identity (..))
+import Data.Containers.ListUtils (nubOrd)
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.List.NonEmpty qualified as NonEmpty
-import Data.Maybe (fromMaybe)
+import Data.Map qualified as Map
+import Data.Maybe (fromMaybe, listToMaybe, mapMaybe)
 import Data.Proxy (Proxy (..))
-import Data.These (mergeTheseWith)
-import Prettyprinter (surround)
+import Data.Set (Set)
+import Data.Set qualified as Set
+import Data.These (These (..))
+import Prettyprinter (fill, surround)
 import System.FilePath
 import Vehicle.Compile.Error
 import Vehicle.Compile.Normalise.Builtin (getDimsExprs)
 import Vehicle.Compile.Normalise.Force (forceThunk)
+import Vehicle.Compile.Normalise.Quote (unnormalise)
 import Vehicle.Compile.Normalise.TypedValue (TypeValue (..), toTypeValue)
 import Vehicle.Compile.Prelude
 import Vehicle.Compile.Print
 import Vehicle.Compile.Print.Error.Property (propertyTraversalErrorDetails)
 import Vehicle.Compile.Print.Error.Typing
-import Vehicle.Compile.Resource (NetworkIOBase (..), NetworkModality (..), NetworkRecordType (..))
+import Vehicle.Compile.Resource (NetworkModality (..), NetworkName, TensorRepresentation (..), TensorSlicePath (..))
 import Vehicle.Data.Builtin.Linearity
 import Vehicle.Data.Builtin.Polarity
 import Vehicle.Data.Builtin.Standard.Core
@@ -32,352 +38,50 @@ import Vehicle.Data.Builtin.Standard.Normalise ()
 import Vehicle.Data.Code.ForcedValue (Thunk, UnforcedType)
 import Vehicle.Data.Code.ForcedValue qualified as Forced
 import Vehicle.Data.DifferentiableLogic (TensorDifferentiableLogicField (..))
-import Vehicle.Data.Tensor (TensorIndices)
 import Vehicle.Data.Variable.Bound.Context.Name
 import Vehicle.Data.Variable.Free.Context (FreeContextT, runFreshFreeContextT)
-import Vehicle.Prelude.Logging (SilentLoggerT, runSilentLogger)
 
 --------------------------------------------------------------------------------
 -- User errors
 
-logCompileError ::
-  (MonadLogger m) =>
-  ExceptT CompileError m a ->
-  m (Either CompileError a)
-logCompileError x = do
+logCompileErrors ::
+  (MonadLogger m, FormattableError e) =>
+  ExceptT (NonEmpty e) m a ->
+  m (Either (NonEmpty e) a)
+logCompileErrors x = do
   e' <- runExceptT x
   case e' of
-    Left err -> logDebug MinDetail (pretty (formatCompileError err))
+    Left errs ->
+      forM_ errs $ \err ->
+        logDebug MinDetail (pretty (formatError err))
     Right _ -> return ()
   return e'
 
-prettyCompileError :: Bool -> CompileError -> Doc a
-prettyCompileError outputAsJSON err = do
-  let vehicleUserError = formatCompileError err
+prettyCompileErrors :: (FormattableError e) => Bool -> NonEmpty e -> Doc a
+prettyCompileErrors outputAsJSON errs = do
+  let vehicleUserErrors = fmap formatError errs
   if outputAsJSON
-    then prettyAsJSON vehicleUserError
-    else pretty vehicleUserError
+    then prettyAsJSON $ NonEmpty.toList vehicleUserErrors
+    else vsep $ fmap pretty vehicleUserErrors
 
 --------------------------------------------------------------------------------
 -- Meaningful error classes
 
-formatCompileError :: CompileError -> VehicleError
-formatCompileError = \case
-  ----------------------
-  -- Developer errors --
-  ----------------------
+-- | Errors that can be formatted into a user-facing error message.
+class FormattableError e where
+  formatError :: e -> VehicleError
 
-  DevError text ->
-    VehicleUserError
-      { provenance = Nothing,
-        problem = text,
-        fix = Nothing
-      }
-  -------------
-  -- Parsing --
-  -------------
+instance FormattableError FrontendError where
+  formatError = frontendErrorDetails
 
-  ParseError _module parseError -> case parseError of
-    RawParseError text ->
-      VehicleUserError
-        { provenance = Nothing,
-          problem = pretty text,
-          fix = Nothing
-        }
-    UnannotatedAbstractDef p name ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "no definition provided for the declaration"
-              <+> prettyIdentName name
-              <> ".",
-          fix =
-            Just $
-              "either provide a definition for"
-                <+> prettyIdentName name
-                <+> "or mark it as an external resource by adding an appropriate annotation, i.e."
-                <+> pretty NetworkDef
-                <> ","
-                  <+> pretty DatasetDef
-                  <+> "or"
-                  <+> pretty (ParameterDef NonInferable)
-                <> "."
-        }
-    MultiplyAnnotatedDef p name ann1 ann2 ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "declaration"
-              <+> prettyIdentName name
-              <+> "cannot simultaneously be annotated with both"
-              <+> squotes ann1
-              <+> "and"
-              <+> squotes ann2
-              <> ".",
-          fix =
-            Just "remove one of annotations."
-        }
-    AbstractDefWithNonAbstractAnnotation p name ann ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "missing definition for"
-              <+> ann
-              <+> prettyIdentName name
-              <> ".",
-          fix =
-            Just $
-              "add a definition for"
-                <+> prettyIdentName name
-                <> "."
-        }
-    TypeDefWithAnnotation p name ann ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "cannot add a"
-              <+> ann
-              <+> "annotation to type definition"
-              <+> prettyIdentName name
-              <> ".",
-          fix =
-            Just $
-              "remove the"
-                <+> ann
-                <+> "annotation"
-                <> "."
-        }
-    FunctionDefWithRecordAnnotation p name ann ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "cannot add a"
-              <+> ann
-              <+> "annotation to function definition"
-              <+> prettyIdentName name
-              <> ".",
-          fix =
-            Just $
-              "either remove the"
-                <+> ann
-                <+> "annotation or convert"
-                <+> pretty name
-                <+> "into a record definition."
-        }
-    RecordDefWithFunctionAnnotation p name ann ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "cannot add a"
-              <+> ann
-              <+> "annotation to record definition"
-              <+> prettyIdentName name
-              <> ".",
-          fix =
-            Just $
-              "either remove the"
-                <+> ann
-                <+> "annotation or convert"
-                <+> prettyIdentName name
-                <+> "into a function definition."
-        }
-    NonAbstractDefWithAbstractAnnotation p name ann ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "The declaration"
-              <+> prettyIdentName name
-              <+> "should not have a definition"
-              <+> "as it has been marked with a"
-              <+> ann
-              <+> "annotation.",
-          fix =
-            Just $
-              "either remove the definition for"
-                <+> prettyIdentName name
-                <+> "or remove the"
-                <+> ann
-                <+> "annotation."
-        }
-    AnnotationWithNoDef p ann ->
-      VehicleUserError
-        { provenance = Just p,
-          problem = "unattached annotation" <+> quotePretty ann,
-          fix = Just "either attach the annotation to a declaration or remove it entirely"
-        }
-    FunctionWithMismatchedNames p name1 name2 ->
-      VehicleUserError
-        { provenance = Just p,
-          problem = "mismatch in function declaration names:" <+> prettyIdentName name1 <+> "and" <+> prettyIdentName name2 <> ".",
-          fix = Just "ensure the function definition has the same name as the declaration it follows."
-        }
-    MissingVariables p symbol ->
-      VehicleUserError
-        { provenance = Just p,
-          problem = "expected at least one variable name after" <+> quotePretty symbol,
-          fix = Just $ "add one or more names after" <+> quotePretty symbol
-        }
-    UnchainableComparisons p prevOrder currentOrder ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "cannot chain"
-              <+> quotePretty prevOrder
-              <+> "and"
-              <+> quotePretty currentOrder,
-          fix = Just "split chained orders into a conjunction"
-        }
-    InvalidAnnotationOption p annotationName parameterName suggestions ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "unknown option"
-              <+> quotePretty parameterName
-              <+> "for"
-              <+> quotePretty annotationName
-              <+> "annotation.",
-          fix =
-            case suggestions of
-              [] -> Nothing
-              (s : _) -> Just $ "did you mean" <+> quotePretty s <> "?"
-        }
-    InvalidAnnotationOptionValue p parameterName parameterValue ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "unable to parse the value"
-              <+> squotes (pretty parameterValue)
-              <+> "for option"
-              <+> quotePretty parameterName,
-          fix = Nothing
-        }
-    DuplicateAnnotationOption p annotation name ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "the annotation"
-              <+> quotePretty annotation
-              <+> "has multiple copies of the option"
-              <+> quotePretty name,
-          fix = Just $ "remove all but one of the instances of" <+> quotePretty name
-        }
-    MissingAnnotationOption p annotation name ->
-      VehicleUserError
-        { provenance = Just p,
-          problem =
-            "the annotation"
-              <+> quotePretty annotation
-              <+> "is missing the option"
-              <+> quotePretty name,
-          fix = Just $ "add a value for the option" <+> quotePretty name
-        }
-    UnknownBuiltin p symbol ->
-      VehicleUserError
-        { provenance = Just p,
-          problem = "Unknown symbol" <+> quotePretty symbol,
-          fix =
-            Just $
-              "Please consult the documentation for a description"
-                <+> "of Vehicle syntax"
-        }
-    UnknownSupportsOperation p name ->
-      VehicleUserError
-        { provenance = Just p,
-          problem = "unknown record operation" <+> quotePretty name,
-          fix = Just $ do
-            let supportedOperations = fmap pretty (enumerate @DerivableRecordOperation)
-            "Please use one of the supported operations:" <> line <> prettyMultiLineList supportedOperations
-        }
-  -------------
-  -- Scoping --
-  -------------
-  MissingRequestedDeclarations names ->
-    VehicleUserError
-      { provenance = Nothing,
-        -- TODO can use Levenschtein distance to search contexts/builtins
-        problem =
-          "Requested to compile the declaration"
-            <+> quotePretty (NonEmpty.head names)
-            <+> "but no declarations exist with that name in the specification.",
-        fix =
-          Just
-            "check the spelling of the names and that the correct specification is being used."
-      }
-  UnboundName p name suggestions ->
-    VehicleUserError
-      { provenance = Just p,
-        problem = "The name" <+> quotePretty name <+> "is not in scope",
-        fix =
-          if null suggestions
-            then Nothing
-            else Just $ "Did you mean to use one of the following:" <> line <> indent 2 (vsep (fmap pretty suggestions))
-      }
-  UnboundRecordAccessor p name suggestions ->
-    VehicleUserError
-      { provenance = Just p,
-        problem = "No record with field" <+> quotePretty name <+> "in scope",
-        fix =
-          if null suggestions
-            then Nothing
-            else Just $ "Did you mean to use one of the following:" <> line <> indent 2 (vsep (fmap pretty suggestions))
-      }
-  DeclarationDeclarationShadowing p name _matching ->
-    VehicleUserError
-      { provenance = Just p,
-        problem = "multiple" <+> typDoc <+> "with the name" <+> quotePretty name,
-        fix = Just "remove or rename the duplicate definitions"
-      }
-    where
-      typDoc = either (const "record fields declared") (const "declarations") name
-  DeclarationBoundShadowing p name ->
-    VehicleUserError
-      { provenance = Just p,
-        problem =
-          "cannot re-use the name"
-            <+> quotePretty name
-            <+> "as a local variable because there is already a declaration with that name.",
-        fix = Just "rename either the original declaration or this variable"
-      }
-  UnmatchedRecord p fields maybeBestMatch -> case maybeBestMatch of
-    Nothing ->
-      VehicleUserError
-        { provenance = Just p,
-          problem = "Unable to find a record declaration with matching fields.",
-          fix = Just $ "declare a record with the fields:" <> lineIndent (vsep $ fmap pretty fields)
-        }
-    Just (ident, RecordMatch {..}) -> do
-      VehicleUserError
-        { provenance = Just p,
-          problem = "Unable to find a record declaration with matching fields.",
-          fix =
-            Just $
-              "it seems likely that the intension is to construct a"
-                <+> quotePretty (nameOf ident)
-                <+> "record."
-                <+> "If so, then "
-                <> suggestionDoc
-        }
-      where
-        mispellingDoc = (["fix the mispellings:" <> lineIndent (vsep (fmap (\(actual, expected) -> pretty actual <+> "->" <+> pretty expected) mispellings)) | not (null mispellings)])
-        missingDoc = (["add the missing fields:" <> lineIndent (vsep $ fmap pretty missingFields) | not (null missingFields)])
-        extraDoc = (["remove the unneeded fields:" <> lineIndent (vsep $ fmap pretty extraFields) | not (null extraFields)])
-        suggestionDocs = mispellingDoc <> missingDoc <> extraDoc
-        suggestionDoc = concatWith (\a b -> a <> line <> "and" <+> b) suggestionDocs
-  ------------
-  -- Typing --
-  ------------
+instance FormattableError BackendError where
+  formatError = backendErrorDetails
 
-  TypingError t -> typingErrorDetails t
-  QuantifiedIfCondition ctx ->
-    VehicleUserError
-      { provenance = Just $ provenanceOf ctx,
-        problem = "cannot currently use quantifiers in `if` conditions.",
-        fix = Just $ implementationLimitation Nothing
-      }
+backendErrorDetails :: BackendError -> VehicleError
+backendErrorDetails = \case
   ---------------
   -- Resources --
   ---------------
-
   ResourcesNotProvided ((resourceType, (ident, p)) :| _) ->
     VehicleUserError
       { provenance = Just p,
@@ -445,7 +149,6 @@ formatCompileError = \case
       }
     where
       entity = if resourceType == Parameter then "value" else "file"
-
   -- Network errors
   NetworkTypeHasVariableSizeTensor (ident, _p) networkType tDim io ->
     VehicleUserError
@@ -483,7 +186,7 @@ formatCompileError = \case
     VehicleUserError
       { provenance = Just p,
         problem =
-          unsupportedAnnotationTypeDescription (pretty (ParameterDef NonInferable)) ident datasetType
+          unsupportedAnnotationTypeDescription (pretty DatasetDef) ident datasetType
             <+> "as the dimension size"
             <> line
             <> indent 2 (prettyFriendlyEmptyCtx variableDim)
@@ -511,8 +214,8 @@ formatCompileError = \case
         fix = Just $ datasetDimensionsFix "dimensions" ident file
       }
     where
-      run :: NameBoundContextT (FreeContextT Builtin (SilentLoggerT Identity)) a -> a
-      run = runSilentLogger . runFreshFreeContextT (Proxy @Builtin) . runFreshNameBoundContextT
+      run :: NameBoundContextT (FreeContextT Builtin Identity) a -> a
+      run = runIdentity . runFreshFreeContextT (Proxy @Builtin) . runFreshNameBoundContextT
 
       dimensionsOf :: UnforcedType Builtin -> Maybe Int
       dimensionsOf typ = do
@@ -724,16 +427,6 @@ formatCompileError = \case
               <+> "be used as the dimension of a dataset"
               <+> "(networks will be supported later)."
       }
-  -- TensorLike errors
-  ZeroFieldTensorLike (ident, p) ->
-    VehicleUserError
-      { provenance = Just p,
-        problem =
-          "annotating the record"
-            <+> quotePretty ident
-            <+> "with @tensor is not currently supported as it has no fields.",
-        fix = Just "remove the @tensor annotation or add fields to the record."
-      }
   --------------------
   -- Backend errors --
   --------------------
@@ -778,8 +471,9 @@ formatCompileError = \case
     where
       causeDoc :: Doc a
       causeDoc = case cause of
-        Left err -> line <> errorInSubsystemMessage "locate the original source of the alternating quantifiers" err
-        Right (q, pq, pp) ->
+        Undiagnosed -> mempty
+        DiagnosisFailed err -> line <> errorInSubsystemMessage "locate the original source of the alternating quantifiers" err
+        Diagnosed (q, pq, pp) ->
           "In particular:"
             <> line
             <> indent 2 (prettyPolarityProvenance pq q pp)
@@ -801,8 +495,9 @@ formatCompileError = \case
     where
       causeDoc :: Doc a
       causeDoc = case cause of
-        Left err -> line <> errorInSubsystemMessage "locate the original source of the non-linearity" err
-        Right source -> case source of
+        Undiagnosed -> mempty
+        DiagnosisFailed err -> line <> errorInSubsystemMessage "locate the original source of the non-linearity" err
+        Diagnosed source -> case source of
           LinearTimesLinear opProv lhs rhs ->
             "In particular the multiplication in"
               <+> pretty opProv
@@ -894,44 +589,22 @@ formatCompileError = \case
         problem = multipleNetworkErrorMessages (pretty queryFormat) ctx apps,
         fix = Just "this is on our road map to fix with VNNLib 2.0, but please open an issue on the Issue tracker with your use-case."
       }
-  UnboundedNetworkInputVariables (ident, p) ctx ((networkName, inputType, inputValue, _userVariables, unboundedInputs) :| _) ->
+  UnboundedNetworkInputVariables (ident, p) ctx networks unboundedInputs ->
     VehicleUserError
       { provenance = Just p,
         problem =
-          "The property"
-            <+> quotePretty ident
-            <+> "cannot be compiled as cannot deduce lower and upper bounds for the input of"
-            <+> lineIndent (pretty networkName)
-            <+> unboundedVarInfo,
-        fix =
-          Just
-            "add additional inequalities that restrict the variables in the value above."
-            {-            <+> case userVariables of
-              [v] -> "the quantified variable" <+> prettyVar v
-              _ -> "the following quantified variables:" <+> hsep (fmap prettyVar userVariables)
-              -}
+          "Cannot compile property"
+            <+> quotePretty (nameOf ident)
+            <+> "because some of the network inputs are unbounded."
+            <> line
+            <> line
+            <> "Verifiers require every network input to have both a lower and an upper bound,"
+              <+> "but Vehicle could not find bounds for the following:"
+            <> line
+            <> indent 2 (vsep (fmap (prettyUnboundedNetworkInput ctx) (NonEmpty.toList unboundedInputs)))
+            <> unboundedNetworkInputsNotes ctx networks unboundedInputs,
+        fix = unboundedNetworkInputsFix ctx networks unboundedInputs
       }
-    where
-      -- prettyVar v = prettyFriendly (WithContext (VBoundVar @NoMeta @Builtin v mempty) ctx)
-      unboundedVarInfo =
-        case inputType of
-          UniModal (RecordIOType (NetworkRecordType _ recordTypeIdent _ fieldNames)) -> do
-            let varName = "x" :: Name
-            pretty varName
-              <> line
-              <> "In particular,"
-                <+> missingBoundsRecord varName fieldNames unboundedInputs
-                <+> "for"
-                <+> pretty (nameOf recordTypeIdent)
-                <+> squotes (pretty varName)
-          UniModal _ ->
-            lineIndent (prettyFriendly (WithContext (Forced.VFreeVar (Identifier userModulePath networkName) [explicit inputValue]) ctx))
-              <> line
-              <> "In particular,"
-                <+> missingBounds unboundedInputs
-                <+> "for tensor"
-                <+> squotes (prettyFriendly (WithContext inputValue ctx))
-          MultiModal _ -> developerError "MultiModal IO is not implmeneted yet"
   UnknownDifferentiableLogic name possibleNames ->
     VehicleUserError
       { provenance = Nothing,
@@ -1031,31 +704,360 @@ datasetDimensionsFix feature ident file =
     <+> quotePretty (takeFileName file)
     <+> "is in the format you were expecting."
 
-errorInSubsystemMessage :: Doc a -> CompileError -> Doc a
-errorInSubsystemMessage task err =
+frontendErrorDetails :: FrontendError -> VehicleError
+frontendErrorDetails = \case
+  ParseError _module parseError -> parseErrorDetails parseError
+  ScopeError scopeError -> scopeErrorDetails scopeError
+  TypeError typeError -> typingErrorDetails typeError
+  ---------------------------
+  -- Declaration filtering --
+  ---------------------------
+  MissingRequestedDeclarations names ->
+    VehicleUserError
+      { provenance = Nothing,
+        -- TODO can use Levenschtein distance to search contexts/builtins
+        problem =
+          "Requested to compile the declaration"
+            <+> quotePretty (NonEmpty.head names)
+            <+> "but no declarations exist with that name in the specification.",
+        fix =
+          Just
+            "check the spelling of the names and that the correct specification is being used."
+      }
+
+parseErrorDetails :: ParseError -> VehicleError
+parseErrorDetails = \case
+  RawParseError text ->
+    VehicleUserError
+      { provenance = Nothing,
+        problem = pretty text,
+        fix = Nothing
+      }
+  UnannotatedAbstractDef p name ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "no definition provided for the declaration"
+            <+> prettyIdentName name
+            <> ".",
+        fix =
+          Just $
+            "either provide a definition for"
+              <+> prettyIdentName name
+              <+> "or mark it as an external resource by adding an appropriate annotation, i.e."
+              <+> pretty NetworkDef
+              <> ","
+                <+> pretty DatasetDef
+                <+> "or"
+                <+> pretty (ParameterDef NonInferable)
+              <> "."
+      }
+  MultiplyAnnotatedDef p name ann1 ann2 ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "declaration"
+            <+> prettyIdentName name
+            <+> "cannot simultaneously be annotated with both"
+            <+> squotes ann1
+            <+> "and"
+            <+> squotes ann2
+            <> ".",
+        fix =
+          Just "remove one of annotations."
+      }
+  AbstractDefWithNonAbstractAnnotation p name ann ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "missing definition for"
+            <+> ann
+            <+> prettyIdentName name
+            <> ".",
+        fix =
+          Just $
+            "add a definition for"
+              <+> prettyIdentName name
+              <> "."
+      }
+  TypeDefWithAnnotation p name ann ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "cannot add a"
+            <+> ann
+            <+> "annotation to type definition"
+            <+> prettyIdentName name
+            <> ".",
+        fix =
+          Just $
+            "remove the"
+              <+> ann
+              <+> "annotation"
+              <> "."
+      }
+  FunctionDefWithRecordAnnotation p name ann ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "cannot add a"
+            <+> ann
+            <+> "annotation to function definition"
+            <+> prettyIdentName name
+            <> ".",
+        fix =
+          Just $
+            "either remove the"
+              <+> ann
+              <+> "annotation or convert"
+              <+> pretty name
+              <+> "into a record definition."
+      }
+  RecordDefWithFunctionAnnotation p name ann ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "cannot add a"
+            <+> ann
+            <+> "annotation to record definition"
+            <+> prettyIdentName name
+            <> ".",
+        fix =
+          Just $
+            "either remove the"
+              <+> ann
+              <+> "annotation or convert"
+              <+> prettyIdentName name
+              <+> "into a function definition."
+      }
+  NonAbstractDefWithAbstractAnnotation p name ann ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "The declaration"
+            <+> prettyIdentName name
+            <+> "should not have a definition"
+            <+> "as it has been marked with a"
+            <+> ann
+            <+> "annotation.",
+        fix =
+          Just $
+            "either remove the definition for"
+              <+> prettyIdentName name
+              <+> "or remove the"
+              <+> ann
+              <+> "annotation."
+      }
+  AnnotationWithNoDef p ann ->
+    VehicleUserError
+      { provenance = Just p,
+        problem = "unattached annotation" <+> quotePretty ann,
+        fix = Just "either attach the annotation to a declaration or remove it entirely"
+      }
+  FunctionWithMismatchedNames p name1 name2 ->
+    VehicleUserError
+      { provenance = Just p,
+        problem = "mismatch in function declaration names:" <+> prettyIdentName name1 <+> "and" <+> prettyIdentName name2 <> ".",
+        fix = Just "ensure the function definition has the same name as the declaration it follows."
+      }
+  MissingVariables p symbol ->
+    VehicleUserError
+      { provenance = Just p,
+        problem = "expected at least one variable name after" <+> quotePretty symbol,
+        fix = Just $ "add one or more names after" <+> quotePretty symbol
+      }
+  MultipleVariablesInSingleBinder p ->
+    VehicleUserError
+      { provenance = Just p,
+        problem = "only a single variable may be bound here",
+        fix = Just "split the binder into separate declarations"
+      }
+  UnchainableComparisons p prevOrder currentOrder ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "cannot chain"
+            <+> quotePretty prevOrder
+            <+> "and"
+            <+> quotePretty currentOrder,
+        fix = Just "split chained orders into a conjunction"
+      }
+  InvalidAnnotationOption p annotationName parameterName suggestions ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "unknown option"
+            <+> quotePretty parameterName
+            <+> "for"
+            <+> quotePretty annotationName
+            <+> "annotation.",
+        fix =
+          case suggestions of
+            [] -> Nothing
+            (s : _) -> Just $ "did you mean" <+> quotePretty s <> "?"
+      }
+  InvalidAnnotationOptionValue p parameterName parameterValue ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "unable to parse the value"
+            <+> squotes (pretty parameterValue)
+            <+> "for option"
+            <+> quotePretty parameterName,
+        fix = Nothing
+      }
+  DuplicateAnnotationOption p annotation name ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "the annotation"
+            <+> quotePretty annotation
+            <+> "has multiple copies of the option"
+            <+> quotePretty name,
+        fix = Just $ "remove all but one of the instances of" <+> quotePretty name
+      }
+  MissingAnnotationOption p annotation name ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "the annotation"
+            <+> quotePretty annotation
+            <+> "is missing the option"
+            <+> quotePretty name,
+        fix = Just $ "add a value for the option" <+> quotePretty name
+      }
+  UnknownBuiltin p symbol ->
+    VehicleUserError
+      { provenance = Just p,
+        problem = "Unknown symbol" <+> quotePretty symbol,
+        fix =
+          Just $
+            "Please consult the documentation for a description"
+              <+> "of Vehicle syntax"
+      }
+  UnknownSupportsOperation p name ->
+    VehicleUserError
+      { provenance = Just p,
+        problem = "unknown record operation" <+> quotePretty name,
+        fix = Just $ do
+          let supportedOperations = fmap pretty (enumerate @DerivableRecordOperation)
+          "Please use one of the supported operations:" <> line <> prettyMultiLineList supportedOperations
+      }
+
+scopeErrorDetails :: ScopeError -> VehicleError
+scopeErrorDetails = \case
+  UnboundName p name suggestions ->
+    VehicleUserError
+      { provenance = Just p,
+        problem = "the name" <+> quotePretty name <+> "is not in scope.",
+        fix = prettySuggestions suggestions
+      }
+  UnboundRecordAccessor p name suggestions ->
+    VehicleUserError
+      { provenance = Just p,
+        problem = "there is no record with the field" <+> quotePretty name <+> "in scope.",
+        fix = prettySuggestions suggestions
+      }
+  DeclarationDeclarationShadowing p name existingDecl@(existingIdent, _) ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "multiple"
+            <+> typDoc
+            <+> "with the name"
+            <+> either quotePretty quotePretty name
+            <> "."
+              <+> "It was previously declared"
+            <> recordDoc
+            <> prettyDeclarationLocation p existingDecl
+            <> ".",
+        fix = Just "remove or rename one of the duplicate definitions."
+      }
+    where
+      typDoc = either (const "record fields") (const "declarations") name
+      recordDoc = case name of
+        Left {} -> " in the record" <+> quotePretty (nameOf existingIdent :: Name)
+        Right {} -> ""
+  DeclarationBoundShadowing p name existingDecl@(_, existingProv) ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "cannot use the name"
+            <+> quotePretty name
+            <+> "for a local variable as it is already the name of a declaration"
+            <> prettyDeclarationLocation p existingDecl
+            <> "."
+              <+> "Local variables are not allowed to shadow declarations.",
+        fix =
+          Just $
+            if isInSameFile p existingProv
+              then "rename either this variable or the declaration."
+              else "rename this variable."
+      }
+  UnmatchedRecord p fields maybeBestMatch -> case maybeBestMatch of
+    Nothing ->
+      VehicleUserError
+        { provenance = Just p,
+          problem = "unable to find a record declaration with matching fields.",
+          fix = Just $ "declare a record with the fields:" <> lineIndent (vsep $ fmap pretty fields)
+        }
+    Just (ident, RecordMatch {..}) -> do
+      VehicleUserError
+        { provenance = Just p,
+          problem = "unable to find a record declaration with matching fields.",
+          fix =
+            Just $
+              "it seems likely that the intention is to construct a"
+                <+> quotePretty (nameOf ident)
+                <+> "record."
+                <+> "If so, then"
+                <+> suggestionDoc
+        }
+      where
+        misspellingDoc = (["fix the misspellings:" <> lineIndent (vsep (fmap (\(actual, expected) -> pretty actual <+> "->" <+> pretty expected) misspellings)) | not (null misspellings)])
+        missingDoc = (["add the missing fields:" <> lineIndent (vsep $ fmap pretty missingFields) | not (null missingFields)])
+        extraDoc = (["remove the unneeded fields:" <> lineIndent (vsep $ fmap pretty extraFields) | not (null extraFields)])
+        suggestionDocs = misspellingDoc <> missingDoc <> extraDoc
+        suggestionDoc = concatWith (\a b -> a <> line <> "and" <+> b) suggestionDocs
+  ZeroFieldTensorLike (ident, p) ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "annotating the record"
+            <+> quotePretty (nameOf ident :: Name)
+            <+> "with @tensor is not currently supported as it has no fields.",
+        fix = Just "remove the @tensor annotation or add fields to the record."
+      }
+  ParameterisedTensorLike (ident, p) ->
+    VehicleUserError
+      { provenance = Just p,
+        problem =
+          "annotating the record"
+            <+> quotePretty (nameOf ident :: Name)
+            <+> "with"
+            <+> pretty AnnTensor
+            <+> "is not currently supported as it has parameters.",
+        fix =
+          Just $
+            "remove the"
+              <+> pretty AnnTensor
+              <+> "annotation, or open an issue at"
+              <+> githubIssues
+              <+> "to discuss adding support."
+      }
+
+errorInSubsystemMessage :: Doc a -> NonEmpty FrontendError -> Doc a
+errorInSubsystemMessage task (err :| _errs) =
   "Unfortunately while trying to"
     <+> task
     <> ","
       <+> "the following error was encountered:"
     <> line
-    <> indent 2 (pretty (formatCompileError err))
+    <> indent 2 (pretty (formatError err))
     <> line
     <> "Please report this as an issue on Github"
       <+> parens githubIssues
     <> line
-
-githubIssues :: Doc a
-githubIssues = "https://github.com/vehicle-lang/vehicle/issues/"
-
-implementationLimitation :: Maybe Int -> Doc a
-implementationLimitation issue =
-  "This is a limitation of the current implementation rather than a fundamental problem."
-    <+> case issue of
-      Nothing -> "If you would like this to be fixed, please open an issue at" <+> squotes githubIssues
-      Just issueNumber ->
-        "If you would like this to be fixed, please comment at"
-          <+> squotes (githubIssues <+> pretty issueNumber)
-          <> "."
 
 prettyResource :: ExternalResource -> Identifier -> Doc a
 prettyResource resourceType ident =
@@ -1162,40 +1164,187 @@ multipleNetworkErrorMessages solver ctx networkNames = do
     <> line
     <> indent 2 (vsep $ fmap prettyApp networkNames)
 
-missingBounds :: UnboundedIndices -> Doc a
-missingBounds = mergeTheseWith (missingOneSidedBounds True) (missingOneSidedBounds False) (\u v -> u <+> "and" <+> v)
+--------------------------------------------------------------------------------
+-- Unbounded network inputs
 
-missingOneSidedBounds :: Bool -> NonEmpty TensorIndices -> Doc a
-missingOneSidedBounds isLowerBound missingIndices =
-  "missing" <+> (if isLowerBound then "lower" else "upper") <+> "bounds" <> case missingIndices of
-    [[]] -> ""
-    _ -> " for indices" <+> vsep (fmap pretty missingIndices)
+-- | The quantified variables that the input to a network application is
+-- computed from.
+inputUserVariables :: CompleteNamedBoundCtx -> UnboundedNetworkInput -> [Lv]
+inputUserVariables ctx input = do
+  let lv = boundCtxLv ctx
+  -- TODO we actually need to do this recursively on any network variables that
+  -- live in this set.
+  Set.toList $ boundVariablesIn lv (unnormalise lv (unboundedInputValue input) :: Expr Builtin)
 
-missingBoundsRecord :: Name -> [Name] -> UnboundedIndices -> Doc a
-missingBoundsRecord varName fieldNames =
-  mergeTheseWith
-    (missingOneSidedBoundsRecord varName fieldNames True)
-    (missingOneSidedBoundsRecord varName fieldNames False)
-    (\u v -> u <+> "and" <+> v)
+-- | Finds the networks whose outputs the input to a network application is
+-- computed from. Vehicle cannot currently bound such inputs.
+inputFeedingNetworks :: CompleteNamedBoundCtx -> Set NetworkName -> UnboundedNetworkInput -> [NetworkName]
+inputFeedingNetworks ctx networks input = do
+  let inputExpr = unnormalise (boundCtxLv ctx) (unboundedInputValue input) :: Expr Builtin
+  filter (`Set.member` networks) $ fmap nameOf $ Set.toList $ freeVarsIn inputExpr
 
-missingOneSidedBoundsRecord :: Name -> [Name] -> Bool -> NonEmpty TensorIndices -> Doc a
-missingOneSidedBoundsRecord varName fieldNames isLowerBound missingFields =
-  "missing" <+> (if isLowerBound then "lower" else "upper") <+> "bounds" <+> case missingFields of
-    [] :| [] -> ""
-    _ ->
-      "for fields"
-        <+> concatWith
-          (surround ", ")
-          (fmap prettyRecordIndices missingFields)
+-- | How an unbounded network input should be described to the user.
+data UnboundedInputDescription a = UnboundedInputDescription
+  { -- | The network application, e.g. @f x@.
+    applicationDoc :: Doc a,
+    -- | The input to the network, e.g. @x@.
+    inputDoc :: Doc a,
+    -- | Whether the input is just a variable rather than a computed value.
+    inputIsVariable :: Bool,
+    -- | Each part of the input that is missing a bound, along with which
+    -- bounds are missing.
+    missingBoundRows :: [(Doc a, Doc a)]
+  }
+
+describeUnboundedInput :: CompleteNamedBoundCtx -> UnboundedNetworkInput -> UnboundedInputDescription a
+describeUnboundedInput ctx input@UnboundedNetworkInput {..} = case unboundedInputType of
+  UniModal (RecordTensor {}) -> do
+    -- Internally record inputs are reconstructed from a tensor variable, so
+    -- where possible refer to the record by the user's quantified variable.
+    let (inputDoc, isVariable) = case inputUserVariables ctx input of
+          [v] | Just name <- lookupLv ctx v -> (pretty name, True)
+          _ -> (valueDoc, valueIsVariable)
+    UnboundedInputDescription
+      { applicationDoc = pretty unboundedNetworkName <+> parensUnless isVariable inputDoc,
+        inputDoc = inputDoc,
+        inputIsVariable = isVariable,
+        missingBoundRows = rowsWith (subinputDoc inputDoc isVariable) unboundedIndices
+      }
+  UniModal PlainTensor {} ->
+    UnboundedInputDescription
+      { applicationDoc = prettyFriendly (WithContext (Forced.VFreeVar (Identifier userModulePath unboundedNetworkName) [explicit unboundedInputValue]) ctx),
+        inputDoc = valueDoc,
+        inputIsVariable = valueIsVariable,
+        missingBoundRows = rowsWith (subinputDoc valueDoc valueIsVariable) unboundedIndices
+      }
+  MultiModal _ -> developerError "MultiModal IO is not implmeneted yet"
   where
-    prettyRecordIndices :: TensorIndices -> Doc a
-    prettyRecordIndices = \case
-      [] -> developerError "only time empty indices can occur is when whole record is bounded"
-      i : is ->
-        pretty varName
-          <> "."
-          <> pretty (fieldNames !! i)
-          <> ( case is of
-                 [] -> ""
-                 _ -> pretty is
-             )
+    valueDoc = prettyFriendly (WithContext unboundedInputValue ctx)
+    valueIsVariable = case unnormalise (boundCtxLv ctx) unboundedInputValue :: Expr Builtin of
+      BoundVar {} -> True
+      _ -> False
+
+    subinputDoc :: Doc a -> Bool -> TensorSlicePath -> Doc a
+    subinputDoc inputDoc isVariable = \case
+      TensorSlicePath [] -> inputDoc
+      slicePath -> parensUnless isVariable inputDoc <> pretty slicePath
+
+    rowsWith :: (TensorSlicePath -> Doc a) -> UnboundedIndices -> [(Doc a, Doc a)]
+    rowsWith describeIndices indices =
+      [ (describeIndices slicePath, missingBoundStatus missing)
+        | (slicePath, missing) <-
+            Map.toList $
+              Map.fromListWith
+                combineMissingBounds
+                [ (slicePath, if isLower then This () else That ())
+                  | (slicePath, isLower) <- NonEmpty.toList indices
+                ]
+      ]
+
+    combineMissingBounds (This ()) (That ()) = These () ()
+    combineMissingBounds (That ()) (This ()) = These () ()
+    combineMissingBounds (These () ()) _ = These () ()
+    combineMissingBounds _ (These () ()) = These () ()
+    combineMissingBounds lowerMissing@This {} _ = lowerMissing
+    combineMissingBounds _ upperMissing@That {} = upperMissing
+
+missingBoundStatus :: These () () -> Doc a
+missingBoundStatus = \case
+  These {} -> "no lower or upper bound"
+  This {} -> "no lower bound"
+  That {} -> "no upper bound"
+
+-- | The maximum number of missing bounds to display per network application.
+maxMissingBoundRows :: Int
+maxMissingBoundRows = 5
+
+prettyUnboundedNetworkInput :: CompleteNamedBoundCtx -> UnboundedNetworkInput -> Doc a
+prettyUnboundedNetworkInput ctx input = do
+  let UnboundedInputDescription {..} = describeUnboundedInput ctx input
+  let (shownRows, hiddenRows) = splitAt maxMissingBoundRows missingBoundRows
+  let width = maximum (0 : fmap (length . show . fst) shownRows)
+  let rowDocs = [fill (width + 2) element <+> status | (element, status) <- shownRows]
+  let hiddenDoc = ["... and" <+> pretty (length hiddenRows) <+> "more" | not (null hiddenRows)]
+  "in" <+> squotes applicationDoc <> ":" <> line <> indent 2 (vsep (rowDocs <> hiddenDoc))
+
+-- | Explains any network inputs that cannot currently be bounded because they
+-- are computed from the outputs of other networks.
+unboundedNetworkInputsNotes :: CompleteNamedBoundCtx -> Set NetworkName -> NonEmpty UnboundedNetworkInput -> Doc a
+unboundedNetworkInputsNotes ctx networks inputs = case filter (not . null . inputFeedingNetworks ctx networks) (NonEmpty.toList inputs) of
+  [] -> ""
+  unboundable -> do
+    let note input =
+          "Note that"
+            <+> squotes (inputDoc (describeUnboundedInput ctx input))
+            <+> "is computed from the output of"
+            <+> prettyQuotedList (fmap pretty (inputFeedingNetworks ctx networks input))
+            <> "."
+    line
+      <> line
+      <> vsep (fmap note unboundable)
+      <> line
+      <> "Vehicle does not currently support bounding network inputs that are computed from the outputs of other networks."
+
+prettyQuotedList :: [Doc a] -> Doc a
+prettyQuotedList = \case
+  [d] -> squotes d
+  ds -> concatWith (surround ", ") (fmap squotes (init ds)) <+> "and" <+> squotes (last ds)
+
+unboundedNetworkInputsFix :: CompleteNamedBoundCtx -> Set NetworkName -> NonEmpty UnboundedNetworkInput -> Maybe (Doc a)
+unboundedNetworkInputsFix ctx networks inputs = do
+  let boundable = NonEmpty.filter (null . inputFeedingNetworks ctx networks) inputs
+  let prettyVar v = pretty (fromMaybe "_" (lookupLv ctx v))
+
+  let boundableFix = case [(input, describeUnboundedInput ctx input) | input <- boundable] of
+        [] -> []
+        described@((_, firstDescription) : _) -> do
+          let quantifiedVars = nubOrd (concatMap (inputUserVariables ctx . fst) described)
+          let binders = case quantifiedVars of
+                [] -> ""
+                vs -> "forall" <+> hsep (fmap prettyVar vs) <+> ". "
+          let element = maybe "x" fst (listToMaybe (missingBoundRows firstDescription))
+          let example = binders <> "... and l <=" <+> element <+> "<= u => ..."
+          let computedHint (input, description)
+                | inputIsVariable description || null (inputUserVariables ctx input) = Nothing
+                | otherwise =
+                    Just $
+                      "Bounding"
+                        <+> prettyQuotedList (fmap prettyVar (inputUserVariables ctx input))
+                        <+> "is sufficient to bound"
+                        <+> squotes (inputDoc description)
+                        <> "."
+          let mainFix =
+                "add assumptions to the property that bound these values, for example:"
+                  <> line
+                  <> indent 2 example
+                  <> line
+                  <> "where 'l' and 'u' are suitable constants."
+          mainFix : mapMaybe computedHint described
+
+  case boundableFix of
+    [] -> Nothing
+    docs -> Just (vsep docs)
+
+-- | The maximum number of suggestions to display for a misspelt name.
+maxSuggestions :: Int
+maxSuggestions = 3
+
+-- | Formats a list of possible corrections for a misspelt name, which is
+-- assumed to be sorted from most to least likely.
+prettySuggestions :: [Name] -> Maybe (Doc a)
+prettySuggestions suggestions = case take maxSuggestions (nubOrd suggestions) of
+  [] -> Nothing
+  [suggestion] -> Just $ "did you mean" <+> quotePretty suggestion <> "?"
+  topSuggestions -> Just $ "did you mean one of the following?" <> lineIndent (vsep (fmap quotePretty topSuggestions))
+
+-- | Describes the location of an existing declaration relative to the location
+-- of the error. Returns an empty document if the location is unknown.
+prettyDeclarationLocation :: Provenance -> DeclProvenance -> Doc a
+prettyDeclarationLocation errorProv (ident, declProv)
+  | file declProv == file noProvenance = moduleDoc
+  | isInSameFile errorProv declProv = " at" <+> pretty (range declProv)
+  | otherwise = moduleDoc <+> "(" <> pretty declProv <> ")"
+  where
+    moduleDoc
+      | isInSameFile errorProv declProv = ""
+      | otherwise = " in module" <+> quotePretty (modulePath ident)

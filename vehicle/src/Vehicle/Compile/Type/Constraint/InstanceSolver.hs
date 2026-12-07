@@ -4,13 +4,12 @@ module Vehicle.Compile.Type.Constraint.InstanceSolver
   )
 where
 
-import Control.Monad.Except (MonadError (..))
 import Data.Either (partitionEithers)
 import Data.Proxy (Proxy (..))
 import Vehicle.Compile.Error
 import Vehicle.Compile.Prelude
 import Vehicle.Compile.Print (prettyExternal)
-import Vehicle.Compile.Print.Error (formatCompileError)
+import Vehicle.Compile.Print.Error.Typing (typingErrorDetails)
 import Vehicle.Compile.Type.Constraint.Core
 import Vehicle.Compile.Type.Constraint.UnificationSolver (runUnificationSolver)
 import Vehicle.Compile.Type.Core
@@ -29,14 +28,13 @@ import Vehicle.Data.Variable.Free.Context (MonadFreeContext (..))
 runInstanceSolver ::
   (MonadInstance builtin m, TypableBuiltin builtin) =>
   Proxy builtin ->
-  InstanceSearchDepth ->
   m ()
-runInstanceSolver proxy depth = do
+runInstanceSolver proxy = do
   logCompilerSection2 MaxDetail "instance solver run" $
     runConstraintSolver
       getActiveInstanceConstraints
       setInstanceConstraints
-      (solveInstanceConstraint depth)
+      solveInstanceConstraint
       True
       proxy
 
@@ -54,26 +52,24 @@ type MonadInstance builtin m =
 solveInstanceConstraint ::
   forall builtin m.
   (MonadInstance builtin m) =>
-  InstanceSearchDepth ->
   WithContext (InstanceConstraint builtin) ->
   m ()
-solveInstanceConstraint depth constraint = do
+solveInstanceConstraint constraint = do
   let goal = instanceGoal $ objectIn constraint
   candidateState <- getCurrentCandidateState constraint
-  solveInstanceGoal constraint candidateState depth goal
+  solveInstanceGoal constraint candidateState goal
 
 solveInstanceGoal ::
   forall builtin m.
   (MonadInstance builtin m) =>
   WithContext (InstanceConstraint builtin) ->
   InstanceCandidateState builtin ->
-  InstanceSearchDepth ->
   InstanceGoal builtin ->
   m ()
-solveInstanceGoal constraint (candidates, failedCandidates) depth goal = do
+solveInstanceGoal constraint (candidates, failedCandidates) goal = do
   -- Try all candidates
   (unsuccessfulCandidates, successfulCandidates) <-
-    partitionEithers <$> traverse (checkCandidate constraint goal depth) candidates
+    partitionEithers <$> traverse (checkCandidate constraint goal) candidates
 
   case successfulCandidates of
     -- If there is a single valid candidate then we adopt the resulting state
@@ -81,32 +77,27 @@ solveInstanceGoal constraint (candidates, failedCandidates) depth goal = do
       logDebug MaxDetail $ "Accepting only remaining candidate:" <+> squotes (prettyExternal successfulCandidate)
       adoptHypotheticalState successfulState
 
-    -- If there are no valid candidates then we fail.
+    -- If there are no valid candidates then the constraint has failed. Record
+    -- the failure and discard the constraint, rather than halting, so that
+    -- other independent errors in the declaration can be found.
     [] -> do
       freeCtx <- getFreeCtx (Proxy @builtin)
       finalConstraint <- substMetaVariables constraint
-      throwError $
-        TypingError $
-          FailedInstanceConstraint $
-            FailedInstanceConstraintError
-              { _freeCtx = freeCtx,
-                failedConstraint = finalConstraint,
-                exploredCandidates = failedCandidates <> unsuccessfulCandidates
-              }
+      let err =
+            FailedInstanceConstraint $
+              FailedInstanceConstraintError
+                { _freeCtx = freeCtx,
+                  failedConstraint = finalConstraint,
+                  exploredCandidates = failedCandidates <> unsuccessfulCandidates
+                }
+      recordFailedConstraint err (mapObject InstanceConstraint constraint)
 
     -- Otherwise there are still multiple valid candidates so we're forced to block.
     _ -> do
       logDebug MaxDetail $
         "Multiple possible candidates:"
           <> lineIndent (vsep $ fmap (prettyExternal . successfulCandidate) successfulCandidates)
-      {-
-            -- Find most general candiate
-            case findLeastGeneralCandidate successfulCandidates of
-              Just SuccessfulInstanceCandidate {..} -> do
-                logDebug MaxDetail $ "Accepting least general candidate:" <+> squotes (prettyExternal successfulCandidate)
-                adoptHypotheticalState successfulState
-              Nothing -> do
-                -}
+
       -- Create the updated constraint
       let newPossibleCandidates = fmap successfulCandidate successfulCandidates
       let newFailedCandidates = failedCandidates <> unsuccessfulCandidates
@@ -115,7 +106,6 @@ solveInstanceGoal constraint (candidates, failedCandidates) depth goal = do
               { instanceCandidateState = Just (newPossibleCandidates, newFailedCandidates)
               }
       -- TODO can we be more precise with the set of blocking metas?
-      -- Probably not as the set of blocking metas will depend on the depth at which we're searching
       blockedConstraint <- blockConstraintOn newConstraint <$> getUnsolvedMetas (Proxy @builtin)
 
       addInstanceConstraints [blockedConstraint]
@@ -201,10 +191,9 @@ checkCandidate ::
   (MonadInstance builtin m) =>
   WithContext (InstanceConstraint builtin) ->
   InstanceGoal builtin ->
-  InstanceSearchDepth ->
   WithContext (InstanceCandidate builtin) ->
   m (Either (FailedInstanceCandidate builtin) (SuccessfulInstanceCandidate builtin))
-checkCandidate constraint goal depth candidate = do
+checkCandidate constraint goal candidate = do
   let candidateDoc = squotes (prettyExternal candidate)
   logCompilerSection2 MaxDetail ("trying candidate instance" <+> candidateDoc) $ do
     result <- runTypeCheckerTHypothetically $ do
@@ -212,20 +201,15 @@ checkCandidate constraint goal depth candidate = do
         logCompilerSection MaxDetail "hypothetically accepting candidate" $
           acceptCandidate constraint goal candidate
 
-      -- Run the solvers to check for conflicts
-      let proxy = Proxy @builtin
-      runUnificationSolver proxy False
-      if depth == 0
-        then return mempty
-        else runInstanceSolver proxy (depth - 1)
+      -- Run the unification solver to check for conflicts
+      runUnificationSolver (Proxy @builtin) False
       return instantiatedSolution
 
     case result of
       Left err -> do
-        let vehicleUserError = formatCompileError err
         logDebug MaxDetail $ line <> "Rejecting" <+> candidateDoc <+> "as a possibility"
-        logDebug MaxDetail $ indent 2 (pretty vehicleUserError) <> line
-        return $ Left (candidate, problem vehicleUserError)
+        logDebug MaxDetail $ indent 2 (pretty (typingErrorDetails err)) <> line
+        return $ Left (candidate, err)
       Right (instantiatedSolution, state) -> do
         logDebug MaxDetail $ "Keeping" <+> candidateDoc <+> "as a possibility" <> line
         return $ Right $ SuccessfulInstanceCandidate candidate state instantiatedSolution

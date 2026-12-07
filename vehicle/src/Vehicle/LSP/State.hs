@@ -1,5 +1,6 @@
 module Vehicle.LSP.State
   ( Server (..),
+    MonadVehicleLsp,
     newServer,
     initialiseServer,
     fileUpdated,
@@ -10,13 +11,14 @@ where
 import Control.Concurrent.STM
 import Control.Monad (forever, when)
 import Control.Monad.IO.Class (MonadIO (..))
+import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Text (unpack)
 import GHC.Conc (forkIO)
 import Language.LSP.Protocol.Types
 import Language.LSP.Server
-import Vehicle.Compile.Error (CompileError (..), ParseError (..), VehicleError, provenance)
+import Vehicle.Compile.Error (FrontendError (..), ParseError (..), VehicleError, provenance)
 import Vehicle.Compile.Prelude (ModulePath, MonadStdIO, Prog, userModulePath)
 import Vehicle.Compile.Print.Error
 import Vehicle.Data.AST.Provenance qualified as P
@@ -27,6 +29,11 @@ import Vehicle.Prelude.Logging (runSilentLoggerT)
 import Vehicle.Prelude.Prettyprinter
 import Vehicle.TypeCheck (TypeCheckOptions (..), typeCheckUserProg)
 import Vehicle.Verify.Specification.IO.Read (MonadReadSpecification)
+
+type MonadVehicleLsp m =
+  ( MonadLsp Config m,
+    MonadReadSpecification m
+  )
 
 data Server = Server
   { stateRef :: TVar ServerState,
@@ -69,7 +76,7 @@ type FileVersion = Int32
 
 data FileState = FileState
   { fileVersion :: FileVersion,
-    fileResult :: Maybe (Either CompileError (Prog Builtin))
+    fileResult :: Maybe (Either (NonEmpty FrontendError) (Prog Builtin))
   }
 
 fileUpdated ::
@@ -100,19 +107,20 @@ data Job = Job FileVersion NormalizedUri
 
 type JobQueue = TQueue Job
 
-lspTypeCheck :: (MonadLsp Config m, MonadReadSpecification m, MonadStdIO m) => NormalizedUri -> m (Either CompileError (Prog Builtin))
+lspTypeCheck :: (MonadReadSpecification m, MonadStdIO m) => NormalizedUri -> m (Either (NonEmpty FrontendError) (Prog Builtin))
 lspTypeCheck uri = do
   case maybeFilePath of
     Nothing ->
       pure $
-        Left $
-          ParseError
-            (userModulePath, "") -- TODO: what can we do if the LSP is handed a bad file path?
-            (RawParseError ("invalid file path! " <> unpack (getUri rawUri)))
+        Left
+          [ ParseError
+              (userModulePath, "") -- TODO: what can we do if the LSP is handed a bad file path?
+              (RawParseError ("invalid file path! " <> unpack (getUri rawUri)))
+          ]
     Just filePath -> do
       (result, _warnings) <-
         runSilentLoggerT
-          ( logCompileError
+          ( logCompileErrors
               ( typeCheckUserProg
                   TypeCheckOptions
                     { specification = filePath,
@@ -126,7 +134,7 @@ lspTypeCheck uri = do
     rawUri = fromNormalizedUri uri
     maybeFilePath = uriToFilePath rawUri
 
-jobWorker :: (MonadLsp Config m, MonadReadSpecification m, MonadStdIO m) => Server -> m ()
+jobWorker :: (MonadReadSpecification m, MonadStdIO m) => Server -> m ()
 jobWorker (Server stateVar jobQueue resultQueue) = forever $ do
   Job version uri <- liftIO $ atomically $ readTQueue jobQueue
 
@@ -148,15 +156,12 @@ jobWorker (Server stateVar jobQueue resultQueue) = forever $ do
           { sourceFiles = Map.insert uri newFileState sourceFiles
           }
 
-      case result of
-        Right {} -> return ()
-        Left err ->
-          writeTQueue resultQueue $
-            Result
-              { version = version,
-                uri = uri,
-                typeError = formatCompileError err
-              }
+      writeTQueue resultQueue $
+        Result
+          { version = version,
+            uri = uri,
+            typeError = either (\(err :| _errs) -> Just (formatError err)) (const Nothing) result
+          }
 
 -------------
 -- Results --
@@ -165,7 +170,7 @@ jobWorker (Server stateVar jobQueue resultQueue) = forever $ do
 data Result = Result
   { version :: Int32,
     uri :: NormalizedUri,
-    typeError :: VehicleError
+    typeError :: Maybe VehicleError
   }
 
 type ResultQueue = TQueue Result
@@ -178,7 +183,7 @@ resultWorker resultQueue = forever $ do
     100
     uri
     (Just version)
-    [(Nothing, [errorDiagnostic typeError])]
+    [(Nothing, maybe [] (\err -> [errorDiagnostic err]) typeError)]
 
 errorDiagnostic :: VehicleError -> Diagnostic
 errorDiagnostic err =

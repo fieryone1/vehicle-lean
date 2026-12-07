@@ -68,9 +68,17 @@ instanceAnn = mkToken B.TokAnnotation "@instance"
 
 typeClassAnn = mkToken B.TokAnnotation "@typeclass"
 
-tokArrow = mkToken B.TokArrow "->"
+tokTypeDef = mkToken B.TokTypeDef "type"
 
-tokForallT = mkToken B.TokForallT "forallT"
+tokRecord = mkToken B.TokRecord "record"
+
+tokWhere = mkToken B.TokWhere "where"
+
+tokSupports = mkToken B.TokSupports "supports"
+
+tokImport = mkToken B.TokImport "import"
+
+tokArrow = mkToken B.TokArrow "->"
 
 tokIf = mkToken B.TokIf "if"
 
@@ -224,6 +232,8 @@ tokSeqOpen = mkToken B.TokSeqOpen "["
 
 tokSeqClose = mkToken B.TokSeqClose "]"
 
+tokUnitLiteral = mkToken B.UnitLit "()"
+
 tokNil = mkToken B.TokNil "nil"
 
 tokCons = mkToken B.TokCons "::"
@@ -249,7 +259,3 @@ tokReduceMul = mkToken B.TokReduceMul "reduceMul"
 tokReduceMin = mkToken B.TokReduceMin "reduceMin"
 
 tokReduceMax = mkToken B.TokReduceMax "reduceMax"
-
-tokHasMap = mkToken B.TokHasMap "HasMap"
-
-tokHasFold = mkToken B.TokHasFold "HasFold"

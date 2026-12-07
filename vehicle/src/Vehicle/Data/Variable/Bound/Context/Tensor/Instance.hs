@@ -11,9 +11,9 @@ import Control.Monad (void)
 import Control.Monad.Error.Class
 import Control.Monad.IO.Class
 import Control.Monad.Reader (MonadReader (..))
-import Control.Monad.State (MonadState (..), MonadTrans (..), StateT (..), evalStateT, gets, mapStateT, modify)
+import Control.Monad.State.Strict (MonadState (..), MonadTrans (..), StateT (..), evalStateT, gets, mapStateT, modify)
 import Vehicle.Compile.Prelude
-import Vehicle.Compile.Resource (NetworkModality (..))
+import Vehicle.Compile.Resource (NetworkModality (..), TensorRepresentation (..))
 import Vehicle.Data.Variable.Bound.Context.Name.Class (MonadNameContext (..), MonadReadableNameContext (..), getBinderDepth)
 import Vehicle.Data.Variable.Bound.Context.Tensor.Class
 import Vehicle.Data.Variable.Bound.Context.Tensor.Core
@@ -26,7 +26,7 @@ import Vehicle.Prelude.IO qualified as VIO
 newtype TensorBoundContextT m a = TensorBoundContextT
   { unTensorBoundContextT :: StateT NestedTensorVariableCtx m a
   }
-  deriving (Functor, Applicative, Monad)
+  deriving newtype (Functor, Applicative, Monad)
 
 -- | Runs a computation in the tensor context monad allowing you to keep track
 -- of all variables including tensor variables and their children.
@@ -94,14 +94,14 @@ instance (Monad m) => MonadTensorBoundContext (TensorBoundContextT m) where
 
   addTensorBinderToContextLocally knownShapePrefix binder action =
     TensorBoundContextT $ do
-      localState (appendTensorVariableToNestedCtx (void binder) (UniModal knownShapePrefix)) $
+      localState (appendTensorVariableToNestedCtx (void binder) (UniModal (PlainTensor () knownShapePrefix))) $
         unTensorBoundContextT action
 
-  addTensorBinderToContextPermenantly p name shape = do
+  addTensorBinderToContextPermenantly p name rep = do
     lv <- getBinderDepth
     TensorBoundContextT $ do
-      modify (appendTensorVariableToNestedCtx (mkExplicitBinder () (Just (p, name))) shape)
-      return $ NestedSliceVariable shape (SliceVariable lv)
+      modify (appendTensorVariableToNestedCtx (mkExplicitBinder () (Just (p, name))) rep)
+      return $ NestedSliceVariable rep (SliceVariable lv)
 
 instance (Monad m) => MonadReadableNameContext (TensorBoundContextT m) where
   getNameContext = TensorBoundContextT $ gets $ fmap Just . nestedVariableCtxNames

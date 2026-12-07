@@ -1,0 +1,53 @@
+module SemanticTokens.Declarations where
+
+import Language.LSP.Protocol.Types (SemanticTokenTypes (..))
+import SemanticTokens.Common (OverlapMode (..), as, expectTokens)
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.HUnit (testCase)
+
+test_tokensDeclarations :: TestTree
+test_tokensDeclarations =
+  testGroup "declarations" $
+    [ testCase "single-argument function" $
+        expectTokens
+          [ "foo" `as` (SemanticTokenTypes_Function, []),
+            " ",
+            ":" `as` (SemanticTokenTypes_Operator, []),
+            " ",
+            "Real" `as` (SemanticTokenTypes_Type, []),
+            " ",
+            "->" `as` (SemanticTokenTypes_Operator, []),
+            " ",
+            "Real" `as` (SemanticTokenTypes_Type, []),
+            "\n",
+            "foo" `as` (SemanticTokenTypes_Function, []),
+            " ",
+            "x" `as` (SemanticTokenTypes_Variable, []),
+            " = ",
+            "x" `as` (SemanticTokenTypes_Variable, []),
+            "\n"
+          ]
+          NoOverlaps,
+      testCase "@ annotations" $
+        expectTokens
+          [ "@parameter" `as` (SemanticTokenTypes_Decorator, []),
+            "\n",
+            "p" `as` (SemanticTokenTypes_Variable, []),
+            " ",
+            ":" `as` (SemanticTokenTypes_Operator, []),
+            " ",
+            "Nat" `as` (SemanticTokenTypes_Type, []),
+            "\n"
+          ]
+          NoOverlaps,
+      testCase "type aliases" $
+        expectTokens
+          [ "type" `as` (SemanticTokenTypes_Keyword, []),
+            " ",
+            "Alias" `as` (SemanticTokenTypes_Type, []),
+            " = ",
+            "Nat" `as` (SemanticTokenTypes_Type, []),
+            "\n"
+          ]
+          NoOverlaps
+    ]

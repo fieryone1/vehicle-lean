@@ -1,5 +1,6 @@
 module Vehicle.Compile.ExpandResources.Parameter
   ( parseParameterValue,
+    getParameterType,
   )
 where
 
@@ -19,6 +20,7 @@ import Vehicle.Data.Code.ForcedValue
 import Vehicle.Data.Code.Interface
 import Vehicle.Data.Real (ExtendedRational (..))
 import Vehicle.Data.Variable.Bound.Context.Name (runFreshNameBoundContextT)
+import Vehicle.Data.Variable.Free.Context (MonadFreeContext)
 
 --------------------------------------------------------------------------------
 -- Parameter parsing
@@ -46,14 +48,14 @@ parseParameterValue decl parameterType providedValue = do
           parseIndex n decl providedValue
         VNatParameter varIdent
           | Map.member varIdent implicitParams ->
-              throwError $ ParameterTypeInferableParameterIndex decl varIdent
+              throwError [ParameterTypeInferableParameterIndex decl varIdent]
         _ -> do
           let gluedType = Glued parameterType (fromParameterType parameterSort)
-          throwError $ ParameterTypeVariableSizeIndex decl gluedType forcedSize
+          throwError [ParameterTypeVariableSizeIndex decl gluedType forcedSize]
 
 getParameterType ::
   forall m.
-  (MonadExpandResources m) =>
+  (MonadFreeContext Builtin m, MonadBackend m) =>
   UnforcedType Builtin ->
   m (ParameterType (Thunk Builtin))
 getParameterType typ = do
@@ -71,27 +73,27 @@ getParameterType typ = do
     VIndexType size -> return $ ParameterIndexType size
     _ -> resourceTypingError "parameter" forcedType
 
-parseBool :: (MonadCompile m) => DeclProvenance -> String -> m (Thunk Builtin)
+parseBool :: (MonadBackend m) => DeclProvenance -> String -> m (Thunk Builtin)
 parseBool decl value = case readMaybe value of
   Just v -> return $ Forced $ IBoolLiteral v
-  Nothing -> throwError $ ParameterValueUnparsable decl value BoolType
+  Nothing -> throwError [ParameterValueUnparsable decl value BoolType]
 
-parseNat :: (MonadCompile m) => DeclProvenance -> String -> m (Thunk Builtin)
+parseNat :: (MonadBackend m) => DeclProvenance -> String -> m (Thunk Builtin)
 parseNat decl value = case readMaybe value of
   Just v
     | v >= 0 -> return $ Forced $ INatLiteral v
-    | otherwise -> throwError $ ParameterValueInvalidNat decl v
-  Nothing -> throwError $ ParameterValueUnparsable decl value NatType
+    | otherwise -> throwError [ParameterValueInvalidNat decl v]
+  Nothing -> throwError [ParameterValueUnparsable decl value NatType]
 
-parseRat :: (MonadCompile m) => DeclProvenance -> String -> m (Thunk Builtin)
+parseRat :: (MonadBackend m) => DeclProvenance -> String -> m (Thunk Builtin)
 parseRat decl value = case rational (pack value) of
-  Left _err -> throwError $ ParameterValueUnparsable decl value RatType
+  Left _err -> throwError [ParameterValueUnparsable decl value RatType]
   Right (v, _) -> return $ Forced $ IRatLiteral $ Finite v
 
-parseIndex :: (MonadCompile m) => Int -> DeclProvenance -> String -> m (Thunk Builtin)
+parseIndex :: (MonadBackend m) => Int -> DeclProvenance -> String -> m (Thunk Builtin)
 parseIndex n decl value = case readMaybe value of
-  Nothing -> throwError $ ParameterValueUnparsable decl value IndexType
+  Nothing -> throwError [ParameterValueUnparsable decl value IndexType]
   Just v ->
     if v >= 0 && v < n
       then return $ Forced $ IIndexLiteral v (Forced $ INatLiteral n)
-      else throwError $ ParameterValueInvalidIndex decl v n
+      else throwError [ParameterValueInvalidIndex decl v n]

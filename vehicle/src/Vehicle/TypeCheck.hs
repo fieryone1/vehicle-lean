@@ -1,3 +1,5 @@
+{-# LANGUAGE GeneralizedNewtypeDeriving #-}
+
 module Vehicle.TypeCheck
   ( TypeCheckOptions (..),
     ProgramContext (..),
@@ -5,6 +7,7 @@ module Vehicle.TypeCheck
     typeCheck,
     typeCheckUserProg,
     runCompileMonad,
+    loadUserSpecification,
   )
 where
 
@@ -12,7 +15,8 @@ import Control.Monad (forM, when)
 import Control.Monad.Except (ExceptT, MonadError (..))
 import Control.Monad.IO.Class (MonadIO)
 import Control.Monad.Reader (MonadReader (..), ReaderT (..), asks)
-import Control.Monad.State (MonadState (..), StateT (..), gets, modify)
+import Control.Monad.State.Strict (MonadState, StateT (..), gets, modify')
+import Control.Monad.Trans.Class (MonadTrans (..))
 import Data.List.NonEmpty (NonEmpty (..))
 import Data.Map (Map)
 import Data.Map qualified as Map
@@ -26,7 +30,7 @@ import Vehicle.Compile.Prelude
 import Vehicle.Compile.Print
 import Vehicle.Compile.Print.Error
 import Vehicle.Compile.Scope (scopeModuleDecls)
-import Vehicle.Compile.Serialise (readObjectFile, writeObjectFile)
+import Vehicle.Compile.Serialise (CachedModule (..), decodeCachedModuleInterface, readObjectFile, writeObjectFile)
 import Vehicle.Compile.Type
 import Vehicle.Compile.Type.Core (emptyInstanceDatabase)
 import Vehicle.Compile.Type.Subsystem
@@ -41,7 +45,7 @@ import Vehicle.Data.Builtin.Standard.Type ()
 import Vehicle.Data.Code.ModuleInterface (ImportedModuleContext, ModuleInterface (..), mergeImportedFreeCtxs, typedModule)
 import Vehicle.Libraries (ensureLatestVersionOfLibraryInstalled, resolveLibrary)
 import Vehicle.Libraries.Core (ResolvedLibrary (..))
-import Vehicle.Libraries.StandardLibrary (standardLibIdent, standardLibrary, standardLibraryContent, standardLibraryDefinitionsModulePath, standardLibraryName)
+import Vehicle.Libraries.Stdlib (getStdlib, stdlibContent, stdlibName)
 import Vehicle.Prelude.Logging.Instance
 import Vehicle.Verify.Specification.IO.Read (MonadReadSpecification, readSpecification)
 
@@ -50,7 +54,7 @@ data TypeCheckOptions = TypeCheckOptions
     secondaryTypeSystem :: Maybe SecondaryTypeSystem,
     declarationsToCompile :: DeclarationNames
   }
-  deriving (Eq, Show)
+  deriving stock (Eq, Show)
 
 typeCheck :: (MonadStdIO IO) => LoggingSettings -> OutputAsJSON -> TypeCheckOptions -> IO ()
 typeCheck loggingSettings outputAsJSON options@TypeCheckOptions {..} =
@@ -62,17 +66,18 @@ typeCheck loggingSettings outputAsJSON options@TypeCheckOptions {..} =
         LinearityTypes -> printPropertyTypes =<< linearityTypeCheck prog mempty
         PolarityTypes -> printPropertyTypes =<< polarityTypeCheck prog mempty
         DecidabilityTypes -> printPropertyTypes . Right =<< decidabilityTypeCheck prog
-        GradientCarryingTypes -> printPropertyTypes . Right =<< gradientTypeCheck @_ @'Train Train (standardLibIdent (nameOf $ BuiltinLogic VehicleLoss)) prog
+        GradientCarryingTypes -> printPropertyTypes . Right =<< gradientTypeCheck @_ @'Train Train (stdlibIdentifier (nameOf $ BuiltinLogic VehicleLoss)) prog
 
 --------------------------------------------------------------------------------
 -- Useful functions that apply to multiple compiler passes
 
 typeCheckUserProg ::
-  (MonadReadSpecification m, MonadStdIO m, MonadCompile m) =>
+  (MonadReadSpecification m, MonadStdIO m, MonadFrontend m) =>
   TypeCheckOptions ->
   m (Prog Builtin)
 typeCheckUserProg TypeCheckOptions {..} = do
-  ensureLatestVersionOfLibraryInstalled standardLibrary standardLibraryContent
+  stdlib <- getStdlib
+  ensureLatestVersionOfLibraryInstalled stdlib stdlibContent
 
   -- Load builtins and definitions
   (userProg, importedModules, moduleGraph) <- loadUserSpecification specification
@@ -86,7 +91,7 @@ typeCheckUserProg TypeCheckOptions {..} = do
   return castFreeProg
 
 checkDeclarationNamesPresent ::
-  (MonadCompile m) =>
+  (MonadFrontend m) =>
   Prog Builtin ->
   DeclarationNames ->
   m (DeclarationFilter Builtin)
@@ -95,9 +100,7 @@ checkDeclarationNamesPresent (Main decls) requestedDeclNames = do
   let missingNames = Set.toList $ Set.fromList requestedDeclNames `Set.difference` actualDeclNames
   case missingNames of
     [] -> return ()
-    n : ns ->
-      throwError $
-        MissingRequestedDeclarations (n :| ns)
+    n : ns -> throwError [MissingRequestedDeclarations (n :| ns)]
 
   let isRootDecl :: Decl Builtin -> Bool
       isRootDecl
@@ -114,11 +117,11 @@ checkDeclarationNamesPresent (Main decls) requestedDeclNames = do
       isTensorCoercionDecl d
 
 printPropertyTypes ::
-  (MonadStdIO m, MonadCompile m, PrintableBuiltin builtin) =>
-  Either CompileError (Prog builtin) ->
+  (MonadStdIO m, MonadFrontend m, PrintableBuiltin builtin) =>
+  Either (NonEmpty FrontendError) (Prog builtin) ->
   m ()
 printPropertyTypes = \case
-  Left err -> throwError err
+  Left errs -> throwError errs
   Right (Main decls) -> do
     let propertyDocs = mapMaybe toPropertySummary decls
     let outputDoc = concatWith (\a b -> a <> line <> b) propertyDocs
@@ -132,17 +135,17 @@ printPropertyTypes = \case
           Just $ propertyName <+> ":" <+> propertyType
         _ -> Nothing
 
+-- | Runs a compilation phase, exiting with the formatted error if it fails.
 runCompileMonad ::
-  forall m a.
-  (MonadStdIO m, MonadReadSpecification m) =>
+  (MonadStdIO IO, FormattableError e) =>
   LoggingSettings ->
   OutputAsJSON ->
-  (forall n. (MonadStdIO n, MonadLogger n, MonadReadSpecification n) => ExceptT CompileError n a) ->
-  m a
+  ExceptT (NonEmpty e) (LoggerT IO) a ->
+  IO a
 runCompileMonad loggingSettings outputAsJSON x = do
-  errorOrResult <- runLoggerT loggingSettings (logCompileError x)
+  errorOrResult <- runLoggerT loggingSettings (logCompileErrors x)
   case errorOrResult of
-    Left err -> fatalError $ prettyCompileError outputAsJSON err
+    Left err -> fatalError $ prettyCompileErrors outputAsJSON err
     Right val -> return val
 
 --------------------------------------------------------------------------------
@@ -165,8 +168,8 @@ data ModuleInfo = ModuleInfo
 
 -- | The full state of the Vehicle program
 data ProgramContext = ProgramContext
-  { moduleGraph :: AdjacencyGraph ModulePath,
-    loadedModules :: Map ModulePath ModuleInfo
+  { moduleGraph :: !(AdjacencyGraph ModulePath),
+    loadedModules :: !(Map ModulePath ModuleInfo)
   }
 
 initialProgramContext :: ProgramContext
@@ -189,7 +192,7 @@ lookupModuleCertain userProg importedModules modulePath
         Just result -> result
 
 flattenProgram ::
-  (MonadCompile m) =>
+  (MonadFrontend m) =>
   Prog Builtin ->
   Map ModulePath [Decl Builtin] ->
   AdjacencyGraph ModulePath ->
@@ -205,32 +208,49 @@ data ModuleStack = ModuleStack
     availableModules :: Map ModulePath FilePath
   }
 
-type MonadTCMProg m =
-  ( MonadState ProgramContext m,
-    MonadReader ModuleStack m,
-    MonadStdIO m,
-    MonadCompile m
-  )
+-- | The monad in which modules are loaded.
+--
+-- The expensive passes (parsing, scoping and type-checking) should be run
+-- directly in the underlying monad `m` via `lift`, rather than in this monad,
+-- as otherwise every operation they perform pays for the extra `ReaderT` and
+-- `StateT` layers. To enforce this, `ModuleLoaderT` deliberately has no
+-- `MonadError FrontendError` instance, so passes that require `MonadFrontend`
+-- cannot be run in it without lifting them first.
+newtype ModuleLoaderT m a = ModuleLoaderT
+  { unModuleLoaderT :: ReaderT ModuleStack (StateT ProgramContext m) a
+  }
+  deriving newtype (Functor, Applicative, Monad, MonadReader ModuleStack, MonadState ProgramContext, MonadLogger)
 
-getCurrentModulePath :: (MonadTCMProg m) => m ModulePath
+instance (MonadError e m) => MonadError e (ModuleLoaderT m) where
+  throwError = lift . throwError
+  catchError m f = ModuleLoaderT (catchError (unModuleLoaderT m) (unModuleLoaderT . f))
+
+instance MonadTrans ModuleLoaderT where
+  lift = ModuleLoaderT . lift . lift
+
+runModuleLoaderT :: (Monad m) => ModuleStack -> ProgramContext -> ModuleLoaderT m a -> m (a, ProgramContext)
+runModuleLoaderT moduleStack programCtx action =
+  runStateT (runReaderT (unModuleLoaderT action) moduleStack) programCtx
+
+getCurrentModulePath :: (Monad m) => ModuleLoaderT m ModulePath
 getCurrentModulePath = asks stackCurrentModule
 
-lookupModule :: (MonadTCMProg m) => ModulePath -> m (Maybe ModuleInfo)
+lookupModule :: (Monad m) => ModulePath -> ModuleLoaderT m (Maybe ModuleInfo)
 lookupModule modulePath = gets (Map.lookup modulePath . loadedModules)
 
-lookupModuleFilePath :: (MonadTCMProg m) => ModulePath -> m FilePath
+lookupModuleFilePath :: (Monad m) => ModulePath -> ModuleLoaderT m FilePath
 lookupModuleFilePath modulePath = do
   maybeFilePath <- asks (Map.lookup modulePath . availableModules)
   case maybeFilePath of
     Nothing -> missingImportError modulePath
     Just moduleFile -> return moduleFile
 
-enterModule :: (MonadTCMProg m) => ModulePath -> m a -> m a
+enterModule :: (Monad m) => ModulePath -> ModuleLoaderT m a -> ModuleLoaderT m a
 enterModule newModule action = do
   currentStack@ModuleStack {..} <- ask
 
   -- Add an edge to the dependency graph
-  modify $ \ProgramContext {..} ->
+  modify' $ \ProgramContext {..} ->
     ProgramContext
       { moduleGraph = insertEdge (stackCurrentModule, newModule) $ insertNode newModule moduleGraph,
         ..
@@ -249,9 +269,9 @@ enterModule newModule action = do
           }
   local (const newStack) action
 
-storeModule :: (MonadTCMProg m) => ModulePath -> ModuleInfo -> m ()
+storeModule :: (Monad m) => ModulePath -> ModuleInfo -> ModuleLoaderT m ()
 storeModule modulePath moduleInfo =
-  modify $ \ProgramContext {..} ->
+  modify' $ \ProgramContext {..} ->
     ProgramContext
       { loadedModules = Map.insert modulePath moduleInfo loadedModules,
         ..
@@ -261,7 +281,7 @@ storeModule modulePath moduleInfo =
 -- Algorithm
 
 loadUserSpecification ::
-  (MonadReadSpecification m, MonadCompile m, MonadStdIO m) =>
+  (MonadReadSpecification m, MonadFrontend m, MonadIO m) =>
   FilePath ->
   m (Prog Builtin, Map ModulePath [Decl Builtin], AdjacencyGraph ModulePath)
 loadUserSpecification specificationFile = do
@@ -273,9 +293,9 @@ loadUserSpecification specificationFile = do
             stackRemainingModules = [],
             availableModules = availableModules
           }
-  let implicitImports = ImportStatement <$> [standardLibraryDefinitionsModulePath]
+  let implicitImports = ImportStatement <$> [stdlibDefinitionsModulePath]
   let action = loadUnloadedModule implicitImports userModulePath
-  (_status, programCtx) <- runStateT (runReaderT action initialStack) initialContext
+  (_status, programCtx) <- runModuleLoaderT initialStack initialContext action
 
   let declsMap = fmap (moduleDeclarations . typedModule . moduleInterface) (loadedModules programCtx)
   let (maybeUserModule, builtinModules) = Map.updateLookupWithKey (\_ _ -> Nothing) userModulePath declsMap
@@ -283,7 +303,7 @@ loadUserSpecification specificationFile = do
   return (userModule, builtinModules, moduleGraph programCtx)
 
 loadLibraries ::
-  (MonadCompile m, MonadIO m) =>
+  (MonadFrontend m, MonadIO m) =>
   FilePath ->
   m (Map ModulePath FilePath)
 loadLibraries specificationFile = do
@@ -291,17 +311,17 @@ loadLibraries specificationFile = do
         ResolvedLibrary
           { resolvedModules = [(userModulePath, specificationFile)]
           }
-  resolvedStandardLibrary <- resolveLibrary standardLibraryName
-  let libraries = [resolvedStandardLibrary, resolvedUserLibrary] :: [ResolvedLibrary]
+  resolvedStdlib <- resolveLibrary stdlibName
+  let libraries = [resolvedStdlib, resolvedUserLibrary] :: [ResolvedLibrary]
   let availableModules = concatMap resolvedModules libraries
   return $ Map.fromListWithKey duplicateModuleError availableModules
 
 -- | Loads a module into the program state and returning `True` if
 -- the module .
 loadModule ::
-  (MonadReadSpecification m, MonadTCMProg m) =>
+  (MonadFrontend m, MonadIO m, MonadReadSpecification m) =>
   ModulePath ->
-  m ModuleInfo
+  ModuleLoaderT m ModuleInfo
 loadModule modulePath =
   enterModule modulePath $ do
     alreadyLoadedModuleInfo <- lookupModule modulePath
@@ -310,46 +330,52 @@ loadModule modulePath =
       Nothing -> loadUnloadedModule mempty modulePath
 
 loadUnloadedModule ::
-  (MonadReadSpecification m, MonadTCMProg m) =>
+  (MonadFrontend m, MonadIO m, MonadReadSpecification m) =>
   [ImportStatement] ->
   ModulePath ->
-  m ModuleInfo
+  ModuleLoaderT m ModuleInfo
 loadUnloadedModule implicitImports modulePath = do
   logCompilerSection2 MidDetail ("loading module" <+> quotePretty modulePath) $ do
     moduleFile <- lookupModuleFilePath modulePath
-    moduleText <- readSpecification moduleFile
-    interfaceFileResult <- readObjectFile moduleFile moduleText
-    moduleInfo <- case interfaceFileResult of
+    moduleText <- lift $ readSpecification moduleFile
+    cachedModuleResult <- lift $ readObjectFile moduleFile moduleText
+    moduleInfo <- case cachedModuleResult of
       Just cachedModule -> loadCachedModule moduleFile implicitImports moduleText cachedModule
       Nothing -> parseAndTypeCheckModule moduleFile implicitImports moduleText
     storeModule modulePath moduleInfo
     return moduleInfo
 
 loadCachedModule ::
-  (MonadTCMProg m, MonadReadSpecification m) =>
+  (MonadFrontend m, MonadIO m, MonadReadSpecification m) =>
   FilePath ->
   [ImportStatement] ->
   ModuleText ->
-  ModuleInterface Builtin ->
-  m ModuleInfo
-loadCachedModule moduleFile implicitImports moduleText moduleInterface = do
-  let Module imports decls = typedModule moduleInterface
-  (status, importedCtx) <- loadImports imports
+  CachedModule ->
+  ModuleLoaderT m ModuleInfo
+loadCachedModule moduleFile implicitImports moduleText cachedModule = do
+  -- Check the imports before decoding the (expensive) cached interface, as if
+  -- any of them have changed then the cached interface is useless.
+  (status, importedCtx) <- loadImports (cachedImports cachedModule)
   case status of
     Changed -> parseAndTypeCheckModule moduleFile implicitImports moduleText
     Unchanged -> do
-      freeCtx <- calculateModuleCtx importedCtx decls
-      return $
-        ModuleInfo
-          { moduleInterface = moduleInterface,
-            moduleFreeCtx = freeCtx,
-            moduleStatus = Unchanged
-          }
+      maybeInterface <- lift $ decodeCachedModuleInterface moduleFile cachedModule
+      case maybeInterface of
+        Nothing -> parseAndTypeCheckModule moduleFile implicitImports moduleText
+        Just moduleInterface -> do
+          let Module _ decls = typedModule moduleInterface
+          freeCtx <- lift $ calculateModuleCtx importedCtx decls
+          return $
+            ModuleInfo
+              { moduleInterface = moduleInterface,
+                moduleFreeCtx = freeCtx,
+                moduleStatus = Unchanged
+              }
 
 loadImports ::
-  (MonadTCMProg m, MonadReadSpecification m) =>
+  (MonadFrontend m, MonadIO m, MonadReadSpecification m) =>
   [ImportStatement] ->
-  m (ModuleStatus, ImportedModuleContext Builtin)
+  ModuleLoaderT m (ModuleStatus, ImportedModuleContext Builtin)
 loadImports imports = do
   results <- forM imports $ \importStatement -> do
     let modulePath = importPath importStatement
@@ -361,24 +387,29 @@ loadImports imports = do
   return (finalStatus, importedCtx)
 
 parseAndTypeCheckModule ::
-  (MonadTCMProg m, MonadReadSpecification m) =>
+  (MonadFrontend m, MonadIO m, MonadReadSpecification m) =>
   FilePath ->
   [ImportStatement] ->
   ModuleText ->
-  m ModuleInfo
+  ModuleLoaderT m ModuleInfo
 parseAndTypeCheckModule moduleFile implicitImports moduleText = do
   modulePath <- getCurrentModulePath
 
-  Module imports decls <- parseModuleText (modulePath, moduleFile) moduleText
+  Module imports decls <- lift $ parseModuleText (modulePath, moduleFile) moduleText
   let finalImports = implicitImports <> imports
   (_status, importedCtx) <- loadImports finalImports
 
   let instances =
-        if modulePath == standardLibraryDefinitionsModulePath
+        if modulePath == stdlibDefinitionsModulePath
           then standardBuiltinInstances
           else emptyInstanceDatabase
-  (scopedDecls, scopingInterface) <- scopeModuleDecls modulePath importedCtx decls
-  (typedDecls, typingInterface, moduleEnv) <- typeCheckModuleDecls modulePath instances importedCtx scopedDecls
+
+  ((scopedDecls, scopingInterface), scopingErrors) <- lift $ scopeModuleDecls modulePath importedCtx decls
+  case scopingErrors of
+    [] -> return ()
+    e : es -> throwError $ fmap ScopeError (e :| es)
+
+  (typedDecls, typingInterface, moduleEnv) <- lift $ typeCheckModuleDecls modulePath instances importedCtx scopedDecls
   let typedModule = Module finalImports typedDecls
 
   let moduleInterface =
@@ -388,7 +419,7 @@ parseAndTypeCheckModule moduleFile implicitImports moduleText = do
             typedModule = typedModule
           }
 
-  writeObjectFile moduleFile moduleText moduleInterface
+  lift $ writeObjectFile moduleFile moduleText moduleInterface
 
   return $
     ModuleInfo
@@ -399,7 +430,7 @@ parseAndTypeCheckModule moduleFile implicitImports moduleText = do
 
 calculateModuleCtx ::
   forall m.
-  (MonadCompile m) =>
+  (MonadFrontend m) =>
   ImportedModuleContext Builtin ->
   [Decl Builtin] ->
   m (FreeCtx Builtin)
@@ -410,13 +441,13 @@ calculateModuleCtx importedCtx = go (mergeImportedFreeCtxs importedCtx)
       [] -> return env
       d : ds -> go (Map.insert (identifierOf d) d env) ds
 
-cyclicImportsError :: (MonadTCMProg m) => ModulePath -> [ModulePath] -> m a
+cyclicImportsError :: (Monad m) => ModulePath -> [ModulePath] -> ModuleLoaderT m a
 cyclicImportsError newModule previousModules =
   developerError $
     "cyclic module imports not yet handled correctly:"
       <> lineIndent (pretty $ newModule : previousModules)
 
-missingImportError :: (MonadTCMProg m) => ModulePath -> m a
+missingImportError :: (Monad m) => ModulePath -> ModuleLoaderT m a
 missingImportError modulePath = do
   allModules <- asks availableModules
   developerError $

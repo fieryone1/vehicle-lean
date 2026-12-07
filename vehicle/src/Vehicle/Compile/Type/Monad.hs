@@ -14,7 +14,6 @@ module Vehicle.Compile.Type.Monad
     getUnsolvedMetas,
     solveMeta,
     getMetasLinkedToMetasIn,
-    trackSolvedMetas,
     prettyMeta,
     substMetaVariables,
     -- Constraints
@@ -22,6 +21,7 @@ module Vehicle.Compile.Type.Monad
     copyContext,
     createFreshInstanceConstraint,
     createFreshApplicationConstraint,
+    createFailedApplicationConstraint,
     createDerivedInstanceConstraint,
     getActiveConstraints,
     getActiveUnificationConstraints,
@@ -33,7 +33,7 @@ module Vehicle.Compile.Type.Monad
     TelescopeType (..),
     instantiateTelescope,
     -- Other
-    clearMetaCtx,
+    resetDeclState,
     logUnsolvedUnknowns,
     findFirstConstraint,
     checkAllConstraintsSolved,
@@ -42,22 +42,23 @@ module Vehicle.Compile.Type.Monad
   )
 where
 
-import Control.Monad (unless, when)
-import Control.Monad.Except (MonadError (..), runExceptT)
-import Control.Monad.Trans.Except (ExceptT)
-import Data.List (partition, sortOn)
+import Control.Monad (filterM, unless, when)
+import Control.Monad.Except (MonadError (..))
+import Data.Foldable (toList)
+import Data.List (sortOn)
 import Data.List.NonEmpty (NonEmpty (..))
-import Data.Maybe (isJust)
 import Data.Proxy (Proxy (..))
-import Vehicle.Compile.Error (CompileError (..), TypingError (..), compilerDeveloperError)
+import Data.Sequence (Seq, (><), pattern Empty, pattern (:<|))
+import Data.Sequence qualified as Seq
+import Vehicle.Compile.Error (FrontendError (..), MonadFrontend)
 import Vehicle.Compile.Normalise.Core
 import Vehicle.Compile.Normalise.Quote (unnormalise)
 import Vehicle.Compile.Prelude
 import Vehicle.Compile.Print (PrettyExternal, prettyExternal, prettyVerbose)
 import Vehicle.Compile.Type.Core
 import Vehicle.Compile.Type.Meta (MetaSet)
-import Vehicle.Compile.Type.Meta.Map qualified as MetaMap
-import Vehicle.Compile.Type.Meta.Variable (MetaInfo (..), addMetaSolution)
+import Vehicle.Compile.Type.Meta.Substitution qualified as MetaSubstitution
+import Vehicle.Compile.Type.Meta.Variable (MetaInfo (..), addMetaSolution, solvedMetaInfos, unsolvedMetaInfos)
 import Vehicle.Compile.Type.Monad.Class
 import Vehicle.Compile.Type.Monad.Instance
 import Vehicle.Data.Builtin.Interface.Print (PrintableBuiltin)
@@ -67,35 +68,46 @@ import Vehicle.Data.Code.ModuleInterface
 import Vehicle.Data.Variable.Bound.Context.Generic
 
 runTypeCheckerTInitially ::
-  (Monad m, TypableBuiltin builtin) =>
+  (MonadFrontend m, TypableBuiltin builtin, PrintableBuiltin builtin, Show builtin) =>
   InstanceDatabase builtin ->
   ImportedModuleContext builtin ->
   TypeCheckerT builtin m a ->
   m (a, ModuleTypingInterface builtin, FreeCtx builtin)
 runTypeCheckerTInitially builtinInstances importedCtx e = do
-  let state = emptyTypeCheckerState builtinInstances importedCtx
-  (result, internalState) <- runTypeCheckerT state e
-  return (result, currentModuleInterface internalState, currentFreeCtx internalState)
+  let initialState = emptyTypeCheckerState builtinInstances importedCtx
+  (outcome, finalState) <- runTypeCheckerT initialState e
+  case outcome of
+    Left err -> throwError [TypeError err]
+    Right result ->
+      return (result, currentModuleInterface finalState, currentFreeCtx finalState)
 
 -- | Runs a hypothetical computation in the type-checker,
--- returning the resulting state of the type-checker.
+-- returning either an error or the resulting state of the type-checker.
+-- The computation counts as failing if it either throws an error or records
+-- any new errors (see `recordTypingError`).
 runTypeCheckerTHypothetically ::
   forall builtin m a.
   (MonadTypeChecker builtin m) =>
-  TypeCheckerT builtin (ExceptT CompileError m) a ->
-  m (Either CompileError (a, TypeCheckerState builtin))
+  TypeCheckerT builtin m a ->
+  m (Either (TypingError builtin) (a, TypeCheckerState builtin))
 runTypeCheckerTHypothetically e = do
   callDepth <- getCallDepth
   state <- getTypeCheckerState
-  result <- runExceptT $ runTypeCheckerT state e
+  let numberOfExistingErrors = Seq.length (recordedErrors (currentDeclState state))
+  (result, finalState) <- runTypeCheckerT state e
+  let finalDeclState = currentDeclState finalState
+  -- The hypothetical state is about to be discarded, so substitute the
+  -- meta-variable solutions found within it into the error now. They
+  -- would otherwise be lost and the user would be shown unsolved metas.
+  let substError = MetaSubstitution.substMetas (metaVariableCtx finalDeclState)
   case result of
-    Right value -> return $ Right value
-    Left err -> case err of
-      DevError {} -> throwError err
-      _ -> do
-        -- If we errored then reset the call depth so logging is not disrupted.
-        setCallDepth callDepth
-        return $ Left err
+    Left err -> do
+      -- If we errored then reset the call depth so logging is not disrupted.
+      setCallDepth callDepth
+      Left <$> substError err
+    Right value -> case Seq.lookup numberOfExistingErrors (recordedErrors finalDeclState) of
+      Nothing -> return $ Right (value, finalState)
+      Just firstNewError -> Left <$> substError firstNewError
 
 -- | Accepts the hypothetical outcome of the type-checker.
 adoptHypotheticalState :: (MonadTypeChecker builtin m) => TypeCheckerState builtin -> m ()
@@ -130,6 +142,35 @@ createFreshApplicationConstraint ::
   MetaSet ->
   m (Expr builtin, Type builtin)
 createFreshApplicationConstraint ctx problem blockingMetas = do
+  (WithContext constraint context, result) <- newApplicationConstraint ctx problem
+  let blockedConstraint = WithContext constraint (blockCtxOn blockingMetas context)
+  addApplicationConstraint blockedConstraint
+  return result
+
+-- | Records that an argument insertion problem can never be solved. Returns
+-- fresh meta-variables standing in for the application and its type, so that
+-- type-checking can continue.
+createFailedApplicationConstraint ::
+  forall builtin m.
+  (MonadTypeChecker builtin m) =>
+  BoundCtx (Type builtin) ->
+  ArgInsertionProblem builtin ->
+  TypingError builtin ->
+  m (Expr builtin, Type builtin)
+createFailedApplicationConstraint ctx problem err = do
+  (WithContext constraint context, result) <- newApplicationConstraint ctx problem
+  recordFailedConstraint err (WithContext (ApplicationConstraint constraint) context)
+  return result
+
+-- | Creates an application constraint for the problem, along with the
+-- meta-variables that stand for the solution and its type.
+newApplicationConstraint ::
+  forall builtin m.
+  (MonadTypeChecker builtin m) =>
+  BoundCtx (Type builtin) ->
+  ArgInsertionProblem builtin ->
+  m (WithContext (ApplicationConstraint builtin), (Expr builtin, Type builtin))
+newApplicationConstraint ctx problem = do
   let p = provenanceOf $ originalFun problem
   (finalTypeID, finalType) <- freshSolutionMeta p (TypeUniverse p 0) Relevant ctx
   (finalExprID, finalExpr) <- freshSolutionMeta p finalType Relevant ctx
@@ -142,9 +183,7 @@ createFreshApplicationConstraint ctx problem blockingMetas = do
           }
 
   context <- createFreshConstraintCtx p ctx
-  let blockedConstraint = WithContext constraint (blockCtxOn blockingMetas context)
-  addApplicationConstraint blockedConstraint
-  return (finalExpr, finalType)
+  return (WithContext constraint context, (finalExpr, finalType))
 
 -- | Adds an entirely new instance constraint (as opposed to one
 -- derived from another constraint).
@@ -217,8 +256,8 @@ addInstanceToInstanceDatabase ::
   m ()
 addInstanceToInstanceDatabase decl priority =
   case decl of
-    DefFunction _ _ _ t e -> do
-      let candidate = InstanceCandidate t e priority
+    DefFunction p ident _ t _ -> do
+      let candidate = InstanceCandidate t (FreeVar p ident) priority
       instanceHead <- findValidInstanceHead (identifierOf decl, provenanceOf decl) candidate
       modifyTypeCheckerState $ \state ->
         state
@@ -242,12 +281,12 @@ findValidInstanceHead ::
 findValidInstanceHead declProv candidate = do
   let expr = candidateExpr candidate
   case findInstanceGoalHead expr of
-    Left _err -> throwError $ TypingError $ InvalidInstanceHead declProv expr
+    Left _err -> throwError $ InvalidInstanceHead declProv expr
     Right instanceHead -> case instanceHead of
       Left typeClassIdent -> do
         typeClassDecl <- getDecl (Proxy @builtin) typeClassIdent
         unless (isTypeClassDecl typeClassDecl) $ do
-          throwError $ TypingError $ NonTypeClassInstanceHead (Proxy @builtin) declProv typeClassIdent
+          throwError $ NonTypeClassInstanceHead (Proxy @builtin) declProv typeClassIdent
         return instanceHead
       Right _builtin -> return instanceHead
 
@@ -260,9 +299,10 @@ solveMeta ::
   m ()
 solveMeta meta solution solutionCtx = do
   metaInfo <- getMetaInfo meta
-  case metaSolution metaInfo of
+  maybeExistingSolution <- getMetaSolution @builtin meta
+  case maybeExistingSolution of
     Just existing ->
-      compilerDeveloperError $
+      developerError $
         "meta-variable"
           <+> pretty meta
           <+> "already solved as"
@@ -288,8 +328,7 @@ solveMeta meta solution solutionCtx = do
 
       modifyTypeCheckerDeclState $ \state ->
         state
-          { metaVariableCtx = addMetaSolution gluedSolution meta (metaVariableCtx state),
-            solvedMetaState = registerSolvedMeta meta (solvedMetaState state)
+          { metaVariableCtx = addMetaSolution gluedSolution meta (metaVariableCtx state)
           }
 
 -- | Attempts to solve as many constraints as possible. Takes in
@@ -298,8 +337,8 @@ solveMeta meta solution solutionCtx = do
 runConstraintSolver ::
   forall builtin m constraint.
   (MonadTypeChecker builtin m, TypableBuiltin builtin, PrettyExternal (Contextualised constraint (ConstraintContext builtin))) =>
-  m [Contextualised constraint (ConstraintContext builtin)] ->
-  ([Contextualised constraint (ConstraintContext builtin)] -> m ()) ->
+  m (Seq (Contextualised constraint (ConstraintContext builtin))) ->
+  (Seq (Contextualised constraint (ConstraintContext builtin)) -> m ()) ->
   (Contextualised constraint (ConstraintContext builtin) -> m ()) ->
   Bool ->
   Proxy builtin ->
@@ -341,7 +380,7 @@ logUnsolvedUnknowns _proxy = do
     unsolvedConstraints <- getActiveConstraints @builtin
 
     isUnblocked <- getIsUnblockedFn
-    let (unblockedConstraints, blockedConstraints) = partition isUnblocked unsolvedConstraints
+    let (unblockedConstraints, blockedConstraints) = Seq.partition isUnblocked unsolvedConstraints
     let constraintsDoc =
           "unsolved-blocked-constraints:"
             <> line
@@ -360,7 +399,8 @@ logUnsolvedUnknowns _proxy = do
               <> indent 2 (prettyExternal decl)
               <> line
 
-    let (solvedMetas, unsolvedMetas) = MetaMap.partition (isJust . metaSolution) updatedMetaVarCtx
+    let solvedMetas = solvedMetaInfos updatedMetaVarCtx
+    let unsolvedMetas = unsolvedMetaInfos updatedMetaVarCtx
 
     return $
       "solved-metas:"
@@ -374,37 +414,40 @@ logUnsolvedUnknowns _proxy = do
         <> constraintsDoc
         <> declDoc
 
-prettyConstraints :: (PrintableBuiltin builtin) => [WithContext (Constraint builtin)] -> Doc a
+prettyConstraints :: (Foldable t, PrintableBuiltin builtin) => t (WithContext (Constraint builtin)) -> Doc a
 prettyConstraints constraints = do
-  let sortedConstraints = sortOn (constraintID . contextOf) constraints
+  let sortedConstraints = sortOn (constraintID . contextOf) (toList constraints)
   let pairs = fmap prettyExternal sortedConstraints
   prettySetLike pairs
 
 -- | Find the first constraint satisfying `p` appending all the constraints that don't satisfy it to
 -- the end of the list, so we don't search through them again immediately next time.
-findFirstConstraint :: forall a. (a -> Bool) -> [a] -> Maybe (a, [a])
-findFirstConstraint p xs = (\(found, seen, unseen) -> (found, unseen <> seen)) <$> go xs
-  where
-    go :: [a] -> Maybe (a, [a], [a])
-    go = \case
-      [] -> Nothing
-      c : cs
-        | p c -> Just (c, [], cs)
-        | otherwise -> fmap (\(found, seen, unseen) -> (found, c : seen, unseen)) (go cs)
+findFirstConstraint :: forall a. (a -> Bool) -> Seq a -> Maybe (a, Seq a)
+findFirstConstraint p xs = do
+  i <- Seq.findIndexL p xs
+  let (seen, rest) = Seq.splitAt i xs
+  case rest of
+    found :<| unseen -> Just (found, unseen >< seen)
+    Empty -> Nothing
 
 checkAllConstraintsSolved ::
-  (MonadTypeChecker builtin m, Eq builtin, NormalisableBuiltin builtin) =>
+  (Foldable t, MonadTypeChecker builtin m, Eq builtin, NormalisableBuiltin builtin) =>
   Proxy builtin ->
-  m [Contextualised constraint (ConstraintContext builtin)] ->
+  m (t (Contextualised constraint (ConstraintContext builtin))) ->
   (constraint -> Constraint builtin) ->
   m ()
-checkAllConstraintsSolved _ getConstraints toConstraint = do
-  constraints <- getConstraints
-  case constraints of
+checkAllConstraintsSolved proxy getConstraints toConstraint = do
+  allConstraints <- getConstraints
+  let constraints = mapObject toConstraint <$> toList allConstraints
+
+  -- Constraints that are unsolved only because another constraint failed
+  -- are not reported, as the failure itself has already been recorded.
+  affectedMetas <- getMetasAffectedByFailedConstraints proxy
+  unaffectedConstraints <- filterM (isUnaffectedBy proxy affectedMetas . objectIn) constraints
+
+  case unaffectedConstraints of
     [] -> return ()
-    (c : cs) -> do
-      let failedConstraints = mapObject toConstraint <$> (c :| cs)
-      throwError $ TypingError $ UnsolvedConstraints failedConstraints
+    (c : cs) -> throwError $ UnsolvedConstraints (c :| cs)
 
 data TelescopeType
   = InstanceTelescope
@@ -418,20 +461,26 @@ instantiateTelescope ::
   (Type builtin, Expr builtin) ->
   m (Type builtin, Expr builtin, [Arg builtin])
 instantiateTelescope telescopeType createFreshInstance boundCtx = \case
-  (Pi _ piBinder exprBody, Lam _ _solutionBinder solutionBody) -> do
+  (Pi _ piBinder exprBody, solution) -> do
     let binderProvenance = provenanceOf piBinder
     let binderType = typeOf piBinder
     let binderRelevance = relevanceOf piBinder
+
     newArg <- case visibilityOf piBinder of
       Explicit {} -> case telescopeType of
-        InstanceTelescope -> compilerDeveloperError "Should not have an explicit argument in instance goal telescope"
+        InstanceTelescope -> developerError "Should not have an explicit argument in instance goal telescope"
         RecordTelescope -> freshMetaExpr binderProvenance binderType binderRelevance boundCtx
       Implicit {} ->
         freshMetaExpr binderProvenance binderType binderRelevance boundCtx
       Instance {} -> do
         createFreshInstance (relevanceOf piBinder) binderType
+
     let exprBodyResult = newArg `substDBInto` exprBody
-    let solutionBodyResult = newArg `substDBInto` solutionBody
+    let solutionBodyResult = case solution of
+          -- If the solution is a lambda then beta-reduce it directly...
+          Lam _ _solutionBinder solutionBody -> newArg `substDBInto` solutionBody
+          -- ...otherwise apply it to the new argument.
+          _ -> normAppList solution [argFromBinder piBinder newArg]
     (typ', body', args) <- instantiateTelescope telescopeType createFreshInstance boundCtx (exprBodyResult, solutionBodyResult)
     return (typ', body', argFromBinder piBinder newArg : args)
   (typ, body) -> return (typ, body, [])

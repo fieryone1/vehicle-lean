@@ -6,17 +6,17 @@ import Data.Aeson (FromJSON, ToJSON)
 import Data.Bifunctor (Bifunctor (..))
 import Data.Foldable (foldrM)
 import Data.List.NonEmpty (NonEmpty (..))
+import Data.Map (Map)
 import Data.Map qualified as Map
 import Data.Set qualified as Set
 import Data.These (These (..))
 import GHC.Generics
-import Vehicle.Compile.Prelude
+import Vehicle.Compile.Resource (TensorSliceOp, TensorSlicePath (..))
 import Vehicle.Data.Assertion
 import Vehicle.Data.Code.LinearExpr
 import Vehicle.Data.Hashing ()
-import Vehicle.Data.Tensor (HasShape (..), RatTensor, TensorIndices, TensorShape, allTensor, anyTensor, zipWithTensor)
+import Vehicle.Data.Tensor (HasShape (..), RatTensor, allTensor, zipWithTensor)
 import Vehicle.Data.Variable.Bound.Context.Name.Class
-import Vehicle.Data.Variable.Bound.Context.Tensor.Core (KnownPrefixOfTensorShape)
 import Vehicle.Data.Variable.Bound.Level
 
 --------------------------------------------------------------------------------
@@ -28,7 +28,7 @@ data BoundedValue value bounds = BoundedValue
   { boundedValue :: value,
     valueBounds :: bounds
   }
-  deriving (Show)
+  deriving stock (Show)
 
 instance Functor (BoundedValue value) where
   fmap f (BoundedValue var bounds) = BoundedValue var (f bounds)
@@ -36,10 +36,10 @@ instance Functor (BoundedValue value) where
 instance Bifunctor BoundedValue where
   bimap f g (BoundedValue var bounds) = BoundedValue (f var) (g bounds)
 
-type UnboundedIndices = These (NonEmpty TensorIndices) (NonEmpty TensorIndices)
+type UnboundedIndices = NonEmpty (TensorSlicePath, Bool)
 
 wholeTensorUnbounded :: UnboundedIndices
-wholeTensorUnbounded = These [[]] [[]]
+wholeTensorUnbounded = [(TensorSlicePath [], True), (TensorSlicePath [], False)]
 
 --------------------------------------------------------------------------------
 -- IsBound
@@ -84,13 +84,8 @@ data LowerBound expr = LowerBound
   { lowerBoundRel :: InequalityRelation,
     lowerBoundValue :: expr
   }
-  deriving (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
-
-instance (NFData expr) => NFData (LowerBound expr)
-
-instance (ToJSON expr) => ToJSON (LowerBound expr)
-
-instance (FromJSON expr) => FromJSON (LowerBound expr)
+  deriving stock (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
+  deriving anyclass (NFData, ToJSON, FromJSON)
 
 instance (HasShape expr) => HasShape (LowerBound expr) where
   shapeOf = shapeOf . lowerBoundValue
@@ -113,13 +108,8 @@ data UpperBound expr = UpperBound
   { upperBoundRel :: InequalityRelation,
     upperBoundValue :: expr
   }
-  deriving (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
-
-instance (NFData expr) => NFData (UpperBound expr)
-
-instance (ToJSON expr) => ToJSON (UpperBound expr)
-
-instance (FromJSON expr) => FromJSON (UpperBound expr)
+  deriving stock (Show, Eq, Ord, Functor, Foldable, Traversable, Generic)
+  deriving anyclass (NFData, ToJSON, FromJSON)
 
 instance (ConstantLike expr m) => IsBound UpperBound expr m where
   andBound (UpperBound r1 v1) (UpperBound r2 v2) = do
@@ -149,13 +139,8 @@ data SliceBounds expr = SliceBounds
   { lowerBounds :: [LowerBound expr],
     upperBounds :: [UpperBound expr]
   }
-  deriving (Show, Eq, Ord, Generic)
-
-instance (NFData expr) => NFData (SliceBounds expr)
-
-instance (ToJSON expr) => ToJSON (SliceBounds expr)
-
-instance (FromJSON expr) => FromJSON (SliceBounds expr)
+  deriving stock (Show, Eq, Ord, Generic)
+  deriving anyclass (NFData, ToJSON, FromJSON)
 
 instance IsBounds SliceBounds constant where
   emptyBounds = SliceBounds mempty mempty
@@ -163,70 +148,50 @@ instance IsBounds SliceBounds constant where
   andBounds (SliceBounds lower1 upper1) (SliceBounds lower2 upper2) =
     SliceBounds (lower1 <> lower2) (upper1 <> upper2)
 
---------------------------------------------------------------------------------
--- A collection of one-sided bounds over
-
--- | A collection of one-sided bounds on slices of a tensor
-data NestedSliceBounds expr = NestedSliceBounds
-  { sliceBounds :: SliceBounds expr,
-    childSliceBounds :: Maybe [NestedSliceBounds expr]
-  }
-  deriving (Show, Eq, Ord)
-
-singleNestedSliceBound ::
-  SliceBounds expr ->
-  TensorShape ->
-  TensorIndices ->
-  NestedSliceBounds expr
-singleNestedSliceBound bounds shape indices = case (shape, indices) of
-  (_, []) -> NestedSliceBounds bounds Nothing
-  (d : ds, idx : idxs) -> do
-    let childBounds = [if i == idx then singleNestedSliceBound bounds ds idxs else emptyBounds | i <- [0 .. d - 1]]
-    NestedSliceBounds emptyBounds (Just childBounds)
-  _ -> developerError "Malformed shape and indices"
-
-instance IsBounds NestedSliceBounds expr where
-  emptyBounds =
-    NestedSliceBounds
-      { sliceBounds = emptyBounds,
-        childSliceBounds = Nothing
-      }
-
-  andBounds bounds1 bounds2 =
-    NestedSliceBounds
-      { sliceBounds = andBounds (sliceBounds bounds1) (sliceBounds bounds2),
-        childSliceBounds = unionMaybeWith (zipWith andBounds) (childSliceBounds bounds1) (childSliceBounds bounds2)
-      }
-
 -------------------------------------------------------------------------------
 -- Tensor bounds
 
--- | This is a data structure for representing partial bounds on a tensor
--- variable and is capable of storing bounds over each nested row in the
--- tensor individually.
+-- | Partial bounds on a tensor-like value (i.e. a tensor or a record of
+-- tensors), stored as the bounds on each slice of the value keyed by the path
+-- to that slice. Bounds are only combined when two of them are on exactly the
+-- same slice, and the structure of the value is only consulted when the bounds
+-- are eliminated (see `Vehicle.Data.Bound.FourierMotzkinElimination`).
+--
+-- Note that as paths are ordered lexicographically, the bounds on a slice
+-- immediately precede the bounds on each of its sub-slices.
 newtype TensorBounds expr = TensorBounds
-  { tensorSliceBounds :: NestedSliceBounds expr
+  { tensorSliceBounds :: Map TensorSlicePath (SliceBounds expr)
   }
-  deriving (Eq, Ord)
+  deriving stock (Show, Eq, Ord)
 
 instance IsBounds TensorBounds expr where
-  emptyBounds =
-    TensorBounds
-      { tensorSliceBounds = emptyBounds
-      }
+  emptyBounds = TensorBounds Map.empty
 
   andBounds (TensorBounds bounds1) (TensorBounds bounds2) =
-    TensorBounds
-      { tensorSliceBounds = andBounds bounds1 bounds2
-      }
+    TensorBounds (Map.unionWith andBounds bounds1 bounds2)
+
+-- | Bounds on the single slice at the given path.
+singletonTensorBounds :: TensorSlicePath -> SliceBounds expr -> TensorBounds expr
+singletonTensorBounds path bounds = TensorBounds (Map.singleton path bounds)
+
+-- | Splits tensor bounds into the bounds on the whole value and the bounds
+-- on each of its immediate sub-slices, keyed by the slice operation that
+-- selects that sub-slice.
+splitTensorBounds :: TensorBounds expr -> (SliceBounds expr, Map TensorSliceOp (TensorBounds expr))
+splitTensorBounds (TensorBounds bounds) = do
+  let boundsOnThisSlice = Map.findWithDefault emptyBounds (TensorSlicePath []) bounds
+  let boundsOnChildren =
+        Map.fromListWith
+          (flip (<>))
+          [(op, [(TensorSlicePath ops, b)]) | (TensorSlicePath (op : ops), b) <- Map.toAscList bounds]
+  (boundsOnThisSlice, TensorBounds . Map.fromAscList <$> boundsOnChildren)
 
 --------------------------------------------------------------------------------
 -- Instantiating bounds
 
 data VariableInfo = VariableInfo
   { parentVariable :: TensorVariable,
-    parentShape :: KnownPrefixOfTensorShape,
-    indices :: TensorIndices
+    slicePath :: TensorSlicePath
   }
 
 type MaybeBounds expr =
@@ -274,21 +239,26 @@ tryToConvertToTensorBounds lookupTensorVar (NormalisedRelation rel expr) = do
       case maybeVar of
         Just VariableInfo {..} -> do
           scaledBound <- scaleConstant (-(1 / coef)) (constantValue expr)
-          bounds <- convertToTensorBounds parentShape indices rel coef scaledBound
-          return $ Just (parentVariable, bounds)
+          return $ Just (parentVariable, convertToTensorBounds slicePath rel coef scaledBound)
         _ -> return Nothing
     _ -> return Nothing
 
 convertToTensorBounds ::
-  (ConstantLike constant m, Show constant) =>
-  KnownPrefixOfTensorShape ->
-  TensorIndices ->
+  TensorSlicePath ->
   Relation ->
   Coefficient ->
   constant ->
-  m (TensorBounds constant)
-convertToTensorBounds shape indices rel coeff bound = do
-  -- c*x + b REL 0   -> x REL (-1/c)*b
+  TensorBounds constant
+convertToTensorBounds path rel coeff bound =
+  singletonTensorBounds path (convertToSliceBounds rel coeff bound)
+
+-- | Converts `c*x + b REL 0` where `bound = (-1/c)*b` into the bounds `x REL bound`.
+convertToSliceBounds ::
+  Relation ->
+  Coefficient ->
+  constant ->
+  SliceBounds constant
+convertToSliceBounds rel coeff bound = do
   let strictness = case rel of
         OEq -> These NonStrict NonStrict
         OLt
@@ -299,9 +269,11 @@ convertToTensorBounds shape indices rel coeff bound = do
           | otherwise -> That NonStrict
 
   let maybeBounds = bimap (`LowerBound` bound) (`UpperBound` bound) strictness
-  let sliceBounds = maybeBoundsToSliceBounds maybeBounds
-  let tensorSliceBounds = singleNestedSliceBound sliceBounds shape indices
-  return $ TensorBounds tensorSliceBounds
+  maybeBoundsToSliceBounds maybeBounds
+
+mapSliceBounds :: (a -> b) -> SliceBounds a -> SliceBounds b
+mapSliceBounds f (SliceBounds lower upper) =
+  SliceBounds (fmap (fmap f) lower) (fmap (fmap f) upper)
 
 --------------------------------------------------------------------------------
 -- Domains
@@ -310,12 +282,22 @@ data Domain expr = Domain
   { lowerBound :: LowerBound expr,
     upperBound :: UpperBound expr
   }
-  deriving (Show, Functor)
+  deriving stock (Show, Functor)
 
+-- | Returns `False` only if the domain is definitely empty, i.e. there exists
+-- some element of the tensor whose lower bound is strictly greater than its
+-- upper bound.
+--
+-- Note that the strictness of the bounds is deliberately ignored, as the
+-- strictness stored in a `Domain` is an over-approximation that is shared
+-- across all elements of the tensor (see `stackBounds`). Using it here could
+-- therefore cause satisfiable domains to be incorrectly marked as
+-- unsatisfiable. See https://github.com/vehicle-lang/vehicle/issues/1061.
+--
+-- In the long run we should fix `Domain`.
 isSatisfiable :: Domain RatTensor -> Bool
-isSatisfiable (Domain LowerBound {..} UpperBound {..}) = do
-  let relation = combineInequalityRelations lowerBoundRel upperBoundRel
-  anyTensor id $ zipWithTensor (inequalityRelationToOp relation) lowerBoundValue upperBoundValue
+isSatisfiable (Domain LowerBound {..} UpperBound {..}) =
+  allTensor id $ zipWithTensor (<=) lowerBoundValue upperBoundValue
 
 isEquality :: Domain RatTensor -> Bool
 isEquality (Domain LowerBound {..} UpperBound {..}) = do

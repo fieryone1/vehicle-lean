@@ -1,27 +1,23 @@
 module Vehicle.Verify.Specification
-  ( QueryMetaData (..),
-    QueryText,
+  ( QueryText,
     isNonTrivial,
     QueryID,
     QuerySet (..),
     Property,
-    traverseProperty,
-    forQueryInProperty,
-    propertySize,
     MultiProperty (..),
     multiPropertyAddresses,
     Specification (..),
     specificationPropertyNames,
     SpecificationCacheIndex (..),
     PropertyVerificationPlan (..),
+    PropertyPlan,
+    QuerySetPlan (..),
+    QuerySetVariables (..),
+    PartitionPlan (..),
+    QueryPlan (..),
+    propertyPlanSize,
     CompilationStep (..),
     ReconstructionDepth (..),
-    VariableCompilationTrace (..),
-    VariableStore (..),
-    getQueryVariables,
-    getVehicleVariableCtx,
-    getQueryVariableMap,
-    getUserVariables,
   )
 where
 
@@ -29,7 +25,6 @@ import Control.DeepSeq (NFData)
 import Data.Aeson (FromJSON, ToJSON (..), genericToJSON)
 import Data.List.NonEmpty (NonEmpty)
 import Data.Map (Map)
-import Data.Map qualified as Map
 import Data.Set (Set)
 import GHC.Generics (Generic)
 import Vehicle.Compile.Constants.Rational
@@ -48,13 +43,8 @@ import Vehicle.Verify.QueryFormat.Core
 data ReconstructionDepth
   = AllDimensions
   | OneDimension
-  deriving (Show, Eq, Ord, Generic)
-
-instance NFData ReconstructionDepth
-
-instance ToJSON ReconstructionDepth
-
-instance FromJSON ReconstructionDepth
+  deriving stock (Show, Eq, Ord, Generic)
+  deriving anyclass (NFData, ToJSON, FromJSON)
 
 instance Pretty ReconstructionDepth where
   pretty = \case
@@ -62,83 +52,16 @@ instance Pretty ReconstructionDepth where
     OneDimension -> "1D"
 
 -- | One step in the process for transforming unreduced user variables into
--- reduced network input and output variables.
+-- reduced network input and output variables. Lists of steps are used to
+-- recreate a satisfying assignment for the user variables from the satisfying
+-- assignment for the network variables returned by the solver.
 data CompilationStep
   = SolveEquality NestedSliceVariable LinearExpression
   | SolveInequalities SliceVariable LinearBounds
   | ReconstructTensorVariable NestedSliceVariable ReconstructionDepth
   | ConvertQuantifiedTensorLike Name Name (NonEmpty Name)
-  deriving (Show, Eq, Ord, Generic)
-
-instance NFData CompilationStep
-
-instance ToJSON CompilationStep
-
-instance FromJSON CompilationStep
-
--- | The steps for transforming unreduced user variables into reduced network
--- input and output varibles.
--- These are used to recreate a satisfying assignment for the user variables
--- from the satisfying assignment for the network variables spat out by the
--- solver.
--- The steps are stored in the same order they occured during compilation.
-newtype VariableCompilationTrace = Reconstruction
-  { reconstructionSteps :: [CompilationStep]
-  }
-  deriving (Generic)
-
-instance NFData VariableCompilationTrace
-
-instance ToJSON VariableCompilationTrace
-
-instance FromJSON VariableCompilationTrace
-
---------------------------------------------------------------------------------
--- Variable store
-
--- Storing the Variable is unnessary and is just for readability. We can get
--- rid of it if we switch to a non-human readable format for the .vcl-plan files.
-data VariableStore = VariableStore
-  { queryVariableMapping :: Map QueryVariable NetworkIOElementVariable,
-    vehicleVariableCtx :: CompleteNamedBoundCtx,
-    userVariables :: Set UserSliceVariable
-  }
-  deriving (Generic)
-
-instance NFData VariableStore
-
-instance ToJSON VariableStore
-
-instance FromJSON VariableStore
-
-getVehicleVariableCtx :: VariableStore -> CompleteNamedBoundCtx
-getVehicleVariableCtx VariableStore {..} = vehicleVariableCtx
-
-getUserVariables :: VariableStore -> Set UserSliceVariable
-getUserVariables VariableStore {..} = userVariables
-
-getQueryVariables :: VariableStore -> [QueryVariable]
-getQueryVariables VariableStore {..} = Map.keys queryVariableMapping
-
-getQueryVariableMap :: VariableStore -> Map QueryVariable NetworkIOElementVariable
-getQueryVariableMap = queryVariableMapping
-
---------------------------------------------------------------------------------
--- Query meta data
-
-data QueryMetaData = QueryMetaData
-  { queryAddress :: !QueryAddress,
-    metaNetwork :: !MetaNetwork,
-    variableStore :: !VariableStore,
-    variableCompilationTrace :: !VariableCompilationTrace
-  }
-  deriving (Generic)
-
-instance NFData QueryMetaData
-
-instance ToJSON QueryMetaData
-
-instance FromJSON QueryMetaData
+  deriving stock (Show, Eq, Ord, Generic)
+  deriving anyclass (NFData, ToJSON, FromJSON)
 
 --------------------------------------------------------------------------------
 -- Query set
@@ -147,25 +70,8 @@ data QuerySet a = QuerySet
   { negated :: !QuerySetNegationStatus,
     queries :: !(DisjunctAll a)
   }
-  deriving (Show, Generic, Functor, Foldable, Traversable)
-
-instance (NFData a) => NFData (QuerySet a)
-
-instance (ToJSON a) => ToJSON (QuerySet a)
-
-instance (FromJSON a) => FromJSON (QuerySet a)
-
-traverseQuerySet ::
-  (Monad m) =>
-  (a -> m b) ->
-  QuerySet a ->
-  m (QuerySet b)
-traverseQuerySet f QuerySet {..} = do
-  queries' <- traverse f queries
-  return $ QuerySet negated queries'
-
-querySetSize :: QuerySet a -> Int
-querySetSize QuerySet {..} = length queries
+  deriving stock (Show, Generic, Functor, Foldable, Traversable)
+  deriving anyclass (NFData, ToJSON, FromJSON)
 
 --------------------------------------------------------------------------------
 -- Property expression
@@ -177,28 +83,6 @@ querySetSize QuerySet {..} = length queries
 -- This type captures this boolean structure, and is parameterised by the type
 -- of data stored at the position of each query.
 type Property a = MaybeTrivial (BooleanExpr (QuerySet a))
-
-traverseProperty ::
-  forall m a b.
-  (Monad m) =>
-  (a -> m b) ->
-  Property a ->
-  m (Property b)
-traverseProperty f = traverse (traverse (traverseQuerySet f))
-
-forQueryInProperty ::
-  (Monad m) =>
-  Property a ->
-  (a -> m ()) ->
-  m ()
-forQueryInProperty p f = do
-  _ <- traverseProperty f p
-  return ()
-
-propertySize :: Property a -> Int
-propertySize = \case
-  Trivial {} -> 0
-  NonTrivial p -> sum (fmap querySetSize p)
 
 --------------------------------------------------------------------------------
 -- MultiProperty
@@ -212,12 +96,11 @@ data MultiProperty property
   | -- | Multiple nested boolean properties e.g. generated by a `foreach`.
     -- They are implicitly conjuncted.
     MultiProperty [MultiProperty property]
-  deriving (Show, Functor, Generic)
+  deriving stock (Show, Functor, Generic)
+  deriving anyclass (FromJSON)
 
 instance (ToJSON property) => ToJSON (MultiProperty property) where
   toJSON = genericToJSON jsonOptions
-
-instance (FromJSON property) => FromJSON (MultiProperty property)
 
 multiPropertyAddresses :: MultiProperty PropertyAddress -> [PropertyAddress]
 multiPropertyAddresses = \case
@@ -230,11 +113,8 @@ multiPropertyAddresses = \case
 -- | A compiled specification, parameterised by the data stored at each query.
 newtype Specification property
   = Specification [(Name, MultiProperty property)]
-  deriving (Show, Generic, Functor)
-
-instance (ToJSON property) => ToJSON (Specification property)
-
-instance (FromJSON property) => FromJSON (Specification property)
+  deriving stock (Show, Generic, Functor)
+  deriving anyclass (ToJSON, FromJSON)
 
 specificationPropertyNames :: Specification a -> [PropertyName]
 specificationPropertyNames (Specification properties) = fmap fst properties
@@ -248,19 +128,70 @@ data SpecificationCacheIndex = SpecificationCacheIndex
   { resourcesIntegrityInfo :: ResourcesIntegrityInfo,
     properties :: [(PropertyName, MultiProperty PropertyAddress)]
   }
-  deriving (Generic)
-
-instance ToJSON SpecificationCacheIndex
-
-instance FromJSON SpecificationCacheIndex
+  deriving stock (Generic)
+  deriving anyclass (ToJSON, FromJSON)
 
 -- | The object that provides the required information to perform the
 -- verification of a single property within a specification.
+--
+-- To avoid duplicating information on disk, the plan mirrors the structure of
+-- compilation: information that is shared between all the queries in a query
+-- set (e.g. the variable context) or all the queries in a partition (e.g. the
+-- steps used to eliminate the user variables) is stored only once at the
+-- appropriate level.
 newtype PropertyVerificationPlan = PropertyVerificationPlan
-  { queryMetaData :: Property QueryMetaData
+  { propertyPlan :: PropertyPlan
   }
-  deriving (Generic)
+  deriving stock (Generic)
+  deriving anyclass (ToJSON, FromJSON)
 
-instance ToJSON PropertyVerificationPlan
+-- | The boolean structure of a property, with a plan for each query set.
+type PropertyPlan = MaybeTrivial (BooleanExpr QuerySetPlan)
 
-instance FromJSON PropertyVerificationPlan
+-- | The plan for a set of queries arising from a single top-level quantifier.
+data QuerySetPlan = QuerySetPlan
+  { negated :: !QuerySetNegationStatus,
+    querySetVariables :: !QuerySetVariables,
+    partitions :: !(DisjunctAll PartitionPlan)
+  }
+  deriving stock (Generic)
+  deriving anyclass (ToJSON, FromJSON)
+
+-- | The variable information that is shared between every query in a query
+-- set.
+data QuerySetVariables = QuerySetVariables
+  { vehicleVariableCtx :: !CompleteNamedBoundCtx,
+    userVariables :: !(Set UserSliceVariable)
+  }
+  deriving stock (Generic)
+  deriving anyclass (NFData, ToJSON, FromJSON)
+
+-- | The plan for the set of queries generated from a single partition.
+data PartitionPlan = PartitionPlan
+  { -- | The compilation steps shared by all queries in the partition. These are
+    -- applied after the query-specific steps during reconstruction.
+    partitionSteps :: ![CompilationStep],
+    partitionQueries :: !(DisjunctAll QueryPlan)
+  }
+  deriving stock (Generic)
+  deriving anyclass (ToJSON, FromJSON)
+
+-- | The information that is specific to a single query.
+data QueryPlan = QueryPlan
+  { queryAddress :: !QueryAddress,
+    metaNetwork :: !MetaNetwork,
+    queryVariableMapping :: !(Map QueryVariable NetworkIOElementVariable),
+    -- | The compilation steps specific to this query. These are applied
+    -- before the partition's steps during reconstruction.
+    querySteps :: ![CompilationStep]
+  }
+  deriving stock (Generic)
+  deriving anyclass (ToJSON, FromJSON)
+
+-- | The number of queries in the property.
+propertyPlanSize :: PropertyPlan -> Int
+propertyPlanSize = \case
+  Trivial {} -> 0
+  NonTrivial p -> sum (fmap querySetPlanSize p)
+  where
+    querySetPlanSize QuerySetPlan {..} = sum (fmap (length . partitionQueries) partitions)

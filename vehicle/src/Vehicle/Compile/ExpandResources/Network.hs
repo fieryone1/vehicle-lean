@@ -5,7 +5,6 @@ module Vehicle.Compile.ExpandResources.Network
 where
 
 import Control.Monad.Except (MonadError (..))
-import Data.List.NonEmpty qualified as NonEmpty
 import Data.Map qualified as Map
 import Vehicle.Compile.Error
 import Vehicle.Compile.ExpandResources.Core
@@ -18,7 +17,7 @@ import Vehicle.Data.Code.ForcedValue
 import Vehicle.Data.Code.Interface
 import Vehicle.Data.Tensor (TensorShape)
 import Vehicle.Data.Variable.Bound.Context.Name (MonadNameContext (addNameToContext), runFreshNameBoundContextT)
-import Vehicle.Data.Variable.Free.Context (getRecordFieldNames, getRecordFields)
+import Vehicle.Data.Variable.Free.Context (getTensorisableRecordFields)
 import Vehicle.Verify.Core (NetworkContextInfo (..))
 
 --------------------------------------------------------------------------------
@@ -55,7 +54,7 @@ getNetworkType decl networkType = do
           outputDetails <- addNameToContext binder $ tensorType Output resultType
           let networkDetails = NetworkType inputDetails outputDetails
           return networkDetails
-    _ -> compilerDeveloperError "Should have caught the fact that the network type is not a function during type-checking"
+    _ -> developerError "Should have caught the fact that the network type is not a function during type-checking"
   where
     gluedType :: GluedType Builtin
     gluedType =
@@ -63,17 +62,19 @@ getNetworkType decl networkType = do
       Glued networkType (Unforced emptyBoundEnv networkType)
 
     tensorType :: InputOrOutput -> UnforcedType Builtin -> m NetworkIOType
-    tensorType io tElem = do
+    tensorType io tElem = UniModal <$> tensorRepresentation io tElem
+
+    tensorRepresentation :: InputOrOutput -> UnforcedType Builtin -> m (TensorRepresentation NetworkBaseType)
+    tensorRepresentation io tElem = do
       forcedType <- forceThunk tElem
       case toTypeValue forcedType of
         VTensorType _ dims -> do
           shape <- tensorDimensions io dims
-          return $ UniModal (TensorIOType $ NetworkTensorType NetworkRatType shape)
+          return $ PlainTensor NetworkRatType shape
         VTypeFreeVar ident _spine -> do
-          fieldNames <- getRecordFieldNames ident
-          fields <- getRecordFields ident
-          shape <- getTensorRecordShape fields
-          return $ UniModal (RecordIOType $ NetworkRecordType NetworkRatType ident shape $ NonEmpty.toList fieldNames)
+          fields <- getTensorisableRecordFields ident
+          recFields <- traverse (\(name, typ) -> (name,) <$> tensorRepresentation io (Unforced emptyBoundEnv typ)) fields
+          return $ RecordTensor ident recFields
         _ -> resourceTypingError ("network" <+> pretty io <+> "tensor") forcedType
 
     tensorDimensions :: InputOrOutput -> UnforcedDims Builtin -> m TensorShape
@@ -82,7 +83,7 @@ getNetworkType decl networkType = do
       case toDimensionsValue forcedDims of
         VDimsNil -> return []
         VDimsCons d ds -> (:) <$> tensorDimension io d <*> tensorDimensions io ds
-        _ -> throwError $ NetworkTypeHasVariableSizeTensor decl gluedType dims io
+        _ -> throwError [NetworkTypeHasVariableSizeTensor decl gluedType dims io]
 
     tensorDimension :: InputOrOutput -> UnforcedDims Builtin -> m Int
     tensorDimension io dim = do
@@ -92,11 +93,11 @@ getNetworkType decl networkType = do
         VFreeVar varIdent _ -> do
           implicitParameters <- getInferableParameterContext
           case Map.lookup varIdent implicitParameters of
-            Just (_, _, Nothing) -> throwError $ NetworkTypeHasImplicitSizeTensor decl gluedType varIdent io
+            Just (_, _, Nothing) -> throwError [NetworkTypeHasImplicitSizeTensor decl gluedType varIdent io]
             Just (_, _, Just (_, _, d)) -> return d
             Nothing -> do
               explicitParameters <- getExplicitParameterContext
               case Map.lookup varIdent explicitParameters of
-                Nothing -> throwError $ NetworkTypeHasVariableSizeTensor decl gluedType dim io
+                Nothing -> throwError [NetworkTypeHasVariableSizeTensor decl gluedType dim io]
                 Just value -> tensorDimension io value
-        _ -> throwError $ NetworkTypeHasVariableSizeTensor decl gluedType dim io
+        _ -> throwError [NetworkTypeHasVariableSizeTensor decl gluedType dim io]

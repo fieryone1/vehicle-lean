@@ -1,7 +1,6 @@
 module Vehicle.Compile.Type.System where
 
 import Data.Proxy (Proxy)
-import Vehicle.Compile.Error (MonadCompile)
 import Vehicle.Compile.Normalise.Quote (unnormalise)
 import Vehicle.Compile.Prelude
 import Vehicle.Compile.Print (prettyVerbose)
@@ -62,6 +61,14 @@ class (TypableBuiltin builtin) => HasTypeSystem builtin where
     WithContext (InstanceConstraint builtin) ->
     m ()
 
+  -- | Whether unsolved meta-variables in the fields of a record declaration
+  -- should be generalised over by adding them as implicit parameters to the
+  -- record's telescope. This is used by subsystems (e.g. the gradient type
+  -- system) that insert holes into types (e.g. `Real ?g`) which cannot be
+  -- solved within the record declaration itself. In the standard type system
+  -- such metas are left unsolved and reported as errors.
+  generaliseRecordDefinitions :: Proxy builtin -> Bool
+
 -- | Attempts to solve as many type-class constraints as possible.
 runAuxiliarySolver :: forall builtin m. (TCM builtin m) => Proxy builtin -> m ()
 runAuxiliarySolver proxy = do
@@ -90,7 +97,8 @@ monomorphisationError b args = do
 data AuxiliaryConstraintProgress builtin
   = Stuck MetaSet
   | Progress [WithContext (UnificationConstraint builtin)] [WithContext (InstanceConstraint builtin)]
-  deriving (Show)
+  | Failed (TypingError builtin)
+  deriving stock (Show)
 
 handleAuxiliaryConstraintProgress ::
   (MonadTypeChecker builtin m, TypableBuiltin builtin) =>
@@ -105,15 +113,21 @@ handleAuxiliaryConstraintProgress solution originalConstraint@(WithContext _ ctx
     instantiateInstanceConstraintSolution originalConstraint unnormSolution
     addUnificationConstraints newUnificationConstraints
     addAuxiliaryInstanceConstraints newAuxiliaryConstraints
+  Failed err ->
+    -- Record the failure and discard the constraint, rather than halting,
+    -- so that other independent errors in the declaration can be found.
+    recordFailedConstraint err (mapObject InstanceConstraint originalConstraint)
 
 instance Semigroup (AuxiliaryConstraintProgress builtin) where
+  x@Failed {} <> _ = x
+  _ <> x@Failed {} = x
   Stuck m1 <> Stuck m2 = Stuck (m1 <> m2)
   Stuck {} <> x@Progress {} = x
   x@Progress {} <> Stuck {} = x
   Progress u1 r1 <> Progress u2 r2 = Progress (u1 <> u2) (r1 <> r2)
 
 blockOn ::
-  (MonadCompile m) =>
+  (MonadLogger m) =>
   MetaSet ->
   m (Maybe (AuxiliaryConstraintProgress builtin))
 blockOn metas

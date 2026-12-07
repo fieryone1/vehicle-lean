@@ -7,6 +7,7 @@ module Vehicle.Compile.Dependency
     DependencyGraph,
     createDependencyGraph,
     createAdjacencyGraph,
+    declDependencies,
     pruneUnusedDeclarations,
     completelyUnusedDeclarations,
   )
@@ -21,7 +22,6 @@ import Data.Set (Set)
 import Data.Set qualified as Set (difference, fromList, notMember, toList)
 import Data.Tree qualified as Tree
 import GHC.Arr ((!))
-import Vehicle.Compile.Error
 import Vehicle.Compile.Prelude
 import Vehicle.Data.Builtin.Standard
 
@@ -91,8 +91,12 @@ createAdjacencyGraph :: [Decl Builtin] -> AdjacencyGraph Identifier
 createAdjacencyGraph ds = AdjacencyGraph $ Map.fromList $ fmap goDecl ds
   where
     goDecl :: Decl Builtin -> (Identifier, Set Identifier)
-    goDecl d = (identifierOf d, execWriter (traverse_ go d))
+    goDecl d = (identifierOf d, declDependencies d)
 
+-- | The set of declarations that the provided declaration directly refers to.
+declDependencies :: Decl Builtin -> Set Identifier
+declDependencies d = execWriter (traverse_ go d)
+  where
     go :: (MonadWriter (Set Identifier) m) => Expr Builtin -> m ()
     go = \case
       BoundVar {} -> return ()
@@ -127,7 +131,7 @@ completelyUnusedDeclarations decls = do
 -- Pruning
 
 pruneUnusedDeclarations ::
-  (MonadCompile m) =>
+  (MonadLogger m) =>
   (Decl Builtin -> Bool) ->
   Prog Builtin ->
   m (Prog Builtin)

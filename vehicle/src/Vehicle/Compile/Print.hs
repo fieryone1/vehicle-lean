@@ -36,11 +36,12 @@ import Vehicle.Compile.Descope
 import Vehicle.Compile.Normalise.Core (MetaLike)
 import Vehicle.Compile.Normalise.Quote (unnormalise)
 import Vehicle.Compile.Prelude
+import Vehicle.Compile.Resource (TensorSlicePath (..))
 import Vehicle.Compile.Simplify
 import Vehicle.Compile.Sugar.Resugar.External as External (delab)
 import Vehicle.Compile.Sugar.Resugar.Internal as Internal (delab)
 import Vehicle.Compile.Type.Core
-import Vehicle.Compile.Type.Meta (MetaInfo (..))
+import Vehicle.Compile.Type.Meta (MetaInfo (..), SolvedMetaInfo (..))
 import Vehicle.Compile.Type.Meta.Map (MetaMap (..))
 import Vehicle.Data.AST.Expr.Desugared qualified as D
 import Vehicle.Data.Assertion (NormalisedRelation (..), prettyFlip)
@@ -48,7 +49,7 @@ import Vehicle.Data.Bound
 import Vehicle.Data.Builtin.Interface.Print
 import Vehicle.Data.Builtin.Standard.Core
 import Vehicle.Data.Code.BooleanExpr
-import Vehicle.Data.Code.ForcedValue (ForcedValue, ForcedValueWithMetas, GenericBoundEnv (..), GenericForcedValue (..), GenericThunk, GenericUnforcedArg, GenericUnforcedBinder, Thunk, ThunkWithMetas, unnormalised)
+import Vehicle.Data.Code.ForcedValue (ForcedValue, ForcedValueWithMetas, GenericBoundEnv (..), GenericForcedValue (..), GenericThunk, GenericUnforcedArg, GenericUnforcedBinder, GluedExprWithMetas, Thunk, ThunkWithMetas, unnormalised)
 import Vehicle.Data.Code.LinearExpr
 import Vehicle.Data.MaybeTrivial
 import Vehicle.Data.Real (ExtendedRational (..))
@@ -270,6 +271,7 @@ type family StrategyFor (tags :: Tags) a :: Strategy where
   StrategyFor tags (Constraint builtin `In` ConstraintContext builtin) = StrategyFor tags (ThunkWithMetas builtin `In` NamedBoundCtx)
   StrategyFor tags (InstanceCandidate builtin `In` BoundCtx (Type builtin)) = StrategyFor tags (Expr builtin `In` NamedBoundCtx)
   StrategyFor tags (MetaInfo builtin `In` NoCtx) = StrategyFor tags (ThunkWithMetas builtin `In` NamedBoundCtx)
+  StrategyFor tags (SolvedMetaInfo builtin `In` NoCtx) = StrategyFor tags (ThunkWithMetas builtin `In` NamedBoundCtx)
   --------------------------
   -- Variable constraints --
   --------------------------
@@ -888,18 +890,32 @@ instance
   (PrettyUsing rest (Type builtin `In` NamedBoundCtx)) =>
   PrettyUsing rest (MetaInfo builtin `In` NoCtx)
   where
-  prettyUsing (MetaInfo {..}, ()) = do
-    let nameCtx = toNamedBoundCtx metaCtx
-    let typeDoc = prettyUsing @rest (metaType, nameCtx)
-    let solutionDoc = case metaSolution of
-          Nothing -> "?"
-          Just solution -> prettyUsing @rest (unnormalised solution, nameCtx)
-    align $
-      prettyMapEntries
-        [ ("solution", solutionDoc),
-          ("type    ", typeDoc),
-          ("context ", prettyNamedBoundCtx nameCtx)
-        ]
+  prettyUsing (info, ()) = prettyMetaInfoWithSolution @rest info Nothing
+
+instance
+  (PrettyUsing rest (Type builtin `In` NamedBoundCtx)) =>
+  PrettyUsing rest (SolvedMetaInfo builtin `In` NoCtx)
+  where
+  prettyUsing (SolvedMetaInfo {..}, ()) = prettyMetaInfoWithSolution @rest solvedMetaInfo (Just metaSolution)
+
+prettyMetaInfoWithSolution ::
+  forall rest builtin a.
+  (PrettyUsing rest (Type builtin `In` NamedBoundCtx)) =>
+  MetaInfo builtin ->
+  Maybe (GluedExprWithMetas builtin) ->
+  Doc a
+prettyMetaInfoWithSolution MetaInfo {..} maybeSolution = do
+  let nameCtx = toNamedBoundCtx metaCtx
+  let typeDoc = prettyUsing @rest (metaType, nameCtx)
+  let solutionDoc = case maybeSolution of
+        Nothing -> "?"
+        Just solution -> prettyUsing @rest (unnormalised solution, nameCtx)
+  align $
+    prettyMapEntries
+      [ ("solution", solutionDoc),
+        ("type    ", typeDoc),
+        ("context ", prettyNamedBoundCtx nameCtx)
+      ]
 
 --------------------------------------------------------------------------------
 -- Assertions
@@ -949,19 +965,20 @@ instance
         [] -> "none"
         _ -> vsep (fmap (\b -> prettyBound (BoundedValue value b, ctx)) bounds)
 
-prettyNestedSliceBounds ::
-  forall bound expr a.
+-- | Prints the bounds on each slice of a tensor, prefixing each bound with
+-- the path to the slice that it bounds (if it is not the whole tensor).
+prettyTensorSliceBounds ::
   (SliceBounds expr -> [bound expr]) ->
   (bound expr -> Doc a) ->
-  NestedSliceBounds expr ->
+  TensorBounds expr ->
   [Doc a]
-prettyNestedSliceBounds toBounds prettyBound = go
-  where
-    go :: NestedSliceBounds expr -> [Doc a]
-    go (NestedSliceBounds sliceBounds maybeChildBounds) = do
-      let boundDoc = prettyBound <$> toBounds sliceBounds
-      let childBoundDocs = maybe [] (fmap go) maybeChildBounds
-      boundDoc <> concat childBoundDocs
+prettyTensorSliceBounds toBounds prettyBound (TensorBounds bounds) = do
+  (path, sliceBounds) <- Map.toAscList bounds
+  bound <- toBounds sliceBounds
+  let boundDoc = prettyBound bound
+  return $ case path of
+    TensorSlicePath [] -> boundDoc
+    _ -> pretty path <> ":" <+> boundDoc
 
 instance
   ( PrettyUsing rest1 (BoundedValue value (LowerBound expr) `In` ctx),
@@ -969,11 +986,11 @@ instance
   ) =>
   PrettyUsing ('Branch rest1 rest2) (BoundedValue value (TensorBounds expr) `In` ctx)
   where
-  prettyUsing (BoundedValue value TensorBounds {..}, ctx) = do
+  prettyUsing (BoundedValue value tensorBounds, ctx) = do
     let printLowerBound bound = prettyUsing @rest1 (BoundedValue value bound, ctx)
     let printUpperBound bound = prettyUsing @rest2 (BoundedValue value bound, ctx)
-    let lowerDocs = prettyNestedSliceBounds lowerBounds printLowerBound tensorSliceBounds
-    let upperDocs = prettyNestedSliceBounds upperBounds printUpperBound tensorSliceBounds
+    let lowerDocs = prettyTensorSliceBounds lowerBounds printLowerBound tensorBounds
+    let upperDocs = prettyTensorSliceBounds upperBounds printUpperBound tensorBounds
     case (lowerDocs, upperDocs) of
       ([], []) -> "unbounded"
       (l : ls, []) -> prettyDocs True (l :| ls)

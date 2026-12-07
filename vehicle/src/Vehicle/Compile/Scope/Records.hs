@@ -2,25 +2,26 @@
 
 module Vehicle.Compile.Scope.Records where
 
-import Control.Monad (unless)
-import Control.Monad.Except (MonadError (..))
+import Control.Monad.Writer.Strict (MonadWriter (..))
 import Data.List.NonEmpty (NonEmpty (..), toList)
 import Data.Set qualified as Set
 import Data.Text qualified as Text
 import Data.Traversable (forM)
 import Vehicle.Compile.Error
 import Vehicle.Compile.Prelude
+import Vehicle.Data.Builtin.Core.StdlibTypeClassOp
 import Vehicle.Data.Builtin.Standard.Core
 import Vehicle.Data.Code.DSL
+import Vehicle.Data.Code.Interface.Patterns
 import Vehicle.Data.DSL
-import Vehicle.Libraries.StandardLibrary
+import Vehicle.Libraries.Stdlib
 import Prelude hiding (pi)
 
 --------------------------------------------------------------------------------
 -- Expr generalisation
 
 generateBuiltinAuxiliaryRecordDefinitions ::
-  (MonadCompile m) =>
+  (MonadLogger m, MonadWriter [ScopeError] m) =>
   Provenance ->
   Identifier ->
   Maybe DefRecordSort ->
@@ -36,7 +37,7 @@ generateBuiltinAuxiliaryRecordDefinitions p ident sort telescope fields derivedO
   -- All records can be used as inputs and outputs to networks
   -- so generate the marker instances that allow them to pass type-checking.
   let validNetworkIOInstances
-        | isStandardLibIdent ident = []
+        | isStdlibIdent ident = []
         | otherwise =
             [ createRecordHasValidIOTypeInstance p ident telescope fields,
               createRecordComparisonInstance p ident telescope fields
@@ -228,7 +229,8 @@ createRecordComparisonInstance p recordIdent telescope fields = do
   let for2 a b f = zipWith f a b
   let finalRecordType = fromDSL mempty parameterisedRecordType
 
-  let instanceMethods = for ["leTC", "ltTC", "geTC", "gtTC", "eqTC", "neTC"] $ \methodName -> do
+  let instanceMethods = for comparisonOps $ \op -> do
+        let methodName = stdlibTypeClassOpName (ComparisonTC op)
         -- Create two new binders, for the records that we are testing and use them to recalculate our indices:
         --    \(r1 : Pair T1 T2) (r2 : Pair T1 T2) -> <body>
         let lhsRecord = mkExplicitBinder (liftDBIndices (Lv 0) finalRecordType) (Just (mempty, "r1"))
@@ -255,10 +257,19 @@ createRecordComparisonInstance p recordIdent telescope fields = do
               -- Apply the method to the fields
               normAppList comparisonMethod [explicit lhsRecordField, explicit rhsRecordField]
 
-        -- Join all of our comparisons together with logical 'and' then use the resulting expression as our method body:
+        -- Join all of our comparisons together and use the resulting expression as our method body:
         --    \(r1 : Pair T1 T2) (r2 : Pair T1 T2) -> (compT1.method r1.f1 r2.f1) and (compT2.method r1.f2 r2.f2)
-        let and' l r = normAppList (Builtin mempty $ BuiltinFunction And) [explicit l, explicit r]
-        let methodFn = Lam mempty lhsRecord $ Lam mempty rhsRecord $ foldr1 and' individualComparisons
+        -- Every comparison is joined with logical 'and', except for '!=' which holds if
+        -- any of the fields differ and so is joined with logical 'or'. Records with no
+        -- fields are always equal, and so fall back to the corresponding unit.
+        let (joinOp, unit) = case op of
+              Ne -> (Or, False)
+              _ -> (And, True)
+        let join l r = normAppList (Builtin mempty $ BuiltinFunction joinOp) [explicit l, explicit r]
+        let combined = case individualComparisons of
+              [] -> IBoolLiteral unit
+              c : cs -> foldr1 join (c :| cs)
+        let methodFn = Lam mempty lhsRecord $ Lam mempty rhsRecord combined
         (FieldName mempty methodName, methodFn)
 
   let functionType = foldr (Pi p) resultType binderList
@@ -271,56 +282,57 @@ createRecordComparisonInstance p recordIdent telescope fields = do
 --------------------------------------------------------------------------------
 
 createTensorRecordConversionFunctions ::
-  (MonadCompile m) =>
+  (MonadLogger m, MonadWriter [ScopeError] m) =>
   Provenance ->
   Identifier ->
   Telescope Builtin ->
   RecordFields Builtin ->
   m [Decl Builtin]
-createTensorRecordConversionFunctions p ident telescope fields = do
-  unless (null telescope) $
-    throwError $
-      UnimplementedFeature p ("Annotating parameterised records with" <+> pretty AnnTensor)
+createTensorRecordConversionFunctions p ident telescope fields
+  | not (null telescope) = do
+      tell [ParameterisedTensorLike (ident, p)]
+      return []
+  | otherwise = case fields of
+      [] -> do
+        tell [ZeroFieldTensorLike (ident, p)]
+        return []
+      f : fs -> do
+        let nonEmptyFields = f :| fs
+        -- We can't actually know the element and the field types at scope checking
+        -- time because the user may be using type synonyms for the tensors, e.g.
+        --
+        --    type Image = Tensor Real [28, 28]
+        --
+        --    @tensor
+        --    record Input where
+        --      { red   : Image
+        --      , green : Image
+        --      , blue  : Image
+        --      }
+        --
+        -- but if we make holes for them, the type checker should be able to fill
+        -- them in.
+        let fieldElementType = hole
+        let fieldDimensions = hole
 
-  nonEmptyFields <- case fields of
-    [] -> throwError $ ZeroFieldTensorLike (ident, p)
-    f : fs -> return $ f :| fs
+        let recordToTensorDecl = createRecordToTensor p ident fieldElementType fieldDimensions nonEmptyFields
+        let tensorToRecordDecl = createTensorToRecord p ident fieldElementType fieldDimensions nonEmptyFields
+        let validNetworkFieldInstance = createValidNetworkFieldInstance p ident
+        let validDatasetTypeInstance = createValidDatasetTypeInstance p ident
+        let validDatasetListElementTypeInstance = createValidDatasetListElementTypeInstance p ident
+        let quantInstance = createTensorLikeHasQuantifierInstance p ident
 
-  -- We can't actually know the element and the field types at scope checking
-  -- time because the user may be using type synonyms for the tensors, e.g.
-  --
-  --    type Image = Tensor Real [28, 28]
-  --
-  --    @tensor
-  --    record Input where
-  --      { red   : Image
-  --      , green : Image
-  --      , blue  : Image
-  --      }
-  --
-  -- but if we make holes for them, the type checker should be able to fill
-  -- them in.
-  let fieldElementType = hole
-  let fieldDimensions = hole
+        let instances =
+              [ recordToTensorDecl,
+                tensorToRecordDecl,
+                validNetworkFieldInstance,
+                validDatasetTypeInstance,
+                validDatasetListElementTypeInstance,
+                quantInstance
+              ]
 
-  let recordToTensorDecl = createRecordToTensor p ident fieldElementType fieldDimensions nonEmptyFields
-  let tensorToRecordDecl = createTensorToRecord p ident fieldElementType fieldDimensions nonEmptyFields
-  let validNetworkFieldInstance = createValidNetworkFieldInstance p ident
-  let validDatasetTypeInstance = createValidDatasetTypeInstance p ident
-  let validDatasetListElementTypeInstance = createValidDatasetListElementTypeInstance p ident
-  let quantInstance = createTensorLikeHasQuantifierInstance p ident
-
-  let instances =
-        [ recordToTensorDecl,
-          tensorToRecordDecl,
-          validNetworkFieldInstance,
-          validDatasetTypeInstance,
-          validDatasetListElementTypeInstance,
-          quantInstance
-        ]
-
-  -- All @tensor annotations should also derive the following operations
-  return instances
+        -- All @tensor annotations should also derive the following operations
+        return instances
 
 createValidNetworkFieldInstance ::
   Provenance ->
@@ -424,8 +436,8 @@ createTensorLikeHasQuantifierInstance p recordIdent = do
   let functionName = Text.pack "_" <> nameOf recordIdent <> "HasQuantifier"
   let functionIdent = Identifier (modulePath recordIdent) functionName
 
-  let forAllTCFieldName = FieldName p "forallTC"
-  let existsTCFieldName = FieldName p "existsTC"
+  let forAllTCFieldName = FieldName p (stdlibTypeClassOpName (QuantifierTC Forall))
+  let existsTCFieldName = FieldName p (stdlibTypeClassOpName (QuantifierTC Exists))
 
   let functionBody =
         Record

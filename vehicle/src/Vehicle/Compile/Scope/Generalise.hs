@@ -4,12 +4,12 @@ module Vehicle.Compile.Scope.Generalise
 where
 
 import Control.Monad (foldM, void, when)
+import Control.Monad.Reader (MonadReader)
 import Control.Monad.Writer.Strict (MonadWriter (..), execWriterT)
 import Data.Foldable (traverse_)
 import Data.Maybe (isNothing)
 import Data.Set (Set)
 import Data.Set qualified as Set
-import Vehicle.Compile.Error
 import Vehicle.Compile.Prelude
 import Vehicle.Compile.Scope.Core
 import Vehicle.Data.AST.Expr.Desugared qualified as S
@@ -19,12 +19,17 @@ import Vehicle.Data.AST.Expr.Desugared qualified as S
 
 type GeneralisableVariable = (Provenance, Name)
 
-generaliseType :: (MonadScopeExpr builtin m) => S.Expr builtin -> m (S.Expr builtin)
+type MonadGeneralise builtin m =
+  ( MonadLogger m,
+    MonadReader (LocalCtx builtin) m
+  )
+
+generaliseType :: (MonadGeneralise builtin m) => S.Expr builtin -> m (S.Expr builtin)
 generaliseType expr = do
   candidates <- execWriterT (findGeneralisableVariables expr)
   generaliseOverVariables (reverse candidates) expr
 
-findGeneralisableVariables :: (MonadScopeExpr builtin m, MonadWriter [GeneralisableVariable] m) => S.Expr builtin -> m ()
+findGeneralisableVariables :: (MonadGeneralise builtin m, MonadWriter [GeneralisableVariable] m) => S.Expr builtin -> m ()
 findGeneralisableVariables = \case
   S.Var p v -> registerVar p v
   S.Universe {} -> return ()
@@ -45,25 +50,26 @@ findGeneralisableVariables = \case
   S.RecordAcc _ record _field -> do
     findGeneralisableVariables record
 
-findGeneralisableVariablesBinder :: (MonadScopeExpr builtin m, MonadWriter [GeneralisableVariable] m) => S.Binder builtin -> m () -> m ()
+findGeneralisableVariablesBinder :: (MonadGeneralise builtin m, MonadWriter [GeneralisableVariable] m) => S.Binder builtin -> m () -> m ()
 findGeneralisableVariablesBinder binder update = do
   traverse_ findGeneralisableVariables binder
   addBinder binder update
 
-registerVar :: (MonadScopeExpr builtin m, MonadWriter [GeneralisableVariable] m) => Provenance -> Name -> m ()
+registerVar :: (MonadGeneralise builtin m, MonadWriter [GeneralisableVariable] m) => Provenance -> Name -> m ()
 registerVar p symbol = do
   maybeVar <- lookupMaybeVariable symbol
-  when (isNothing maybeVar) $ tell [(p, symbol)]
+  when (isNothing maybeVar && nameStartsWithLowerCase symbol) $
+    tell [(p, symbol)]
 
 generaliseOverVariables ::
-  (MonadCompile m) =>
+  (MonadLogger m) =>
   [GeneralisableVariable] ->
   S.Expr builtin ->
   m (S.Expr builtin)
 generaliseOverVariables vars e = fst <$> foldM generaliseOverVariable (e, mempty) vars
 
 generaliseOverVariable ::
-  (MonadCompile m) =>
+  (MonadLogger m) =>
   (S.Expr builtin, Set Name) ->
   GeneralisableVariable ->
   m (S.Expr builtin, Set Name)

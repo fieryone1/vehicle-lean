@@ -1,6 +1,7 @@
 module Vehicle.Compile.Scope.Core
   ( ScopableBuiltin (..),
     MonadScope,
+    ScopeT,
     ModuleInterface,
     runMonadScopeT,
     addNewDecl,
@@ -8,19 +9,21 @@ module Vehicle.Compile.Scope.Core
     addNewRecordDefField,
     isScopingBuiltinModule,
     MonadScopeExpr,
+    LocalCtx,
     runMonadScopeExprT,
     addBinder,
+    checkShadowing,
     lookupRecordDefinitionByField,
     lookupRecordDefinitionByFields,
     lookupVariable,
     lookupMaybeVariable,
-    mispellingsSortedByLikelihood,
+    misspellingsSortedByLikelihood,
   )
 where
 
-import Control.Monad.Except (MonadError (..))
 import Control.Monad.Reader (MonadReader (..), ReaderT, asks, runReaderT)
 import Control.Monad.State (MonadState (..), StateT (..))
+import Control.Monad.Writer.Strict (MonadWriter (..), WriterT (..))
 import Data.Bifunctor (Bifunctor (..))
 import Data.Foldable (maximumBy)
 import Data.List (elemIndex)
@@ -34,14 +37,14 @@ import Vehicle.Compile.Error
 import Vehicle.Compile.Prelude
 import Vehicle.Data.Builtin.Interface.Print (PrintableBuiltin)
 import Vehicle.Data.Code.ModuleInterface
-import Vehicle.Libraries.StandardLibrary (isBuiltinModule)
+import Vehicle.Libraries.Stdlib (isBuiltinModule)
 
 --------------------------------------------------------------------------------
 -- Builtin interface
 
 class (PrintableBuiltin builtin, Ord builtin) => ScopableBuiltin builtin where
   generateAuxiliaryRecordDefinitions ::
-    (MonadCompile m) =>
+    (MonadLogger m, MonadWriter [ScopeError] m) =>
     Provenance ->
     Identifier ->
     Maybe DefRecordSort ->
@@ -54,35 +57,51 @@ class (PrintableBuiltin builtin, Ord builtin) => ScopableBuiltin builtin where
 -- Scope checking over declarations
 
 type MonadScope builtin m =
-  ( MonadCompile m,
+  ( MonadLogger m,
+    MonadWriter [ScopeError] m,
     ScopableBuiltin builtin,
     MonadReader (ModulePath, ImportedModuleContext builtin) m,
     MonadState (ModuleScopingInterface builtin) m
   )
 
+-- | The concrete monad used for scope checking declarations.
+type ScopeT builtin m =
+  ReaderT
+    (ModulePath, ImportedModuleContext builtin)
+    (StateT (ModuleScopingInterface builtin) (WriterT [ScopeError] m))
+
 runMonadScopeT ::
-  (MonadCompile m) =>
+  (Monad m) =>
   ModulePath ->
   ImportedModuleContext builtin ->
-  ReaderT (ModulePath, ImportedModuleContext builtin) (StateT (ModuleScopingInterface builtin) m) a ->
-  m (a, ModuleScopingInterface builtin)
-runMonadScopeT modulePath importedCtx action = do
-  runStateT (runReaderT action (modulePath, importedCtx)) emptyModuleScopingInterface
+  ScopeT builtin m a ->
+  m ((a, ModuleScopingInterface builtin), [ScopeError])
+runMonadScopeT modulePath importedCtx action =
+  runWriterT $ runStateT (runReaderT action (modulePath, importedCtx)) emptyModuleScopingInterface
 
 -- | Called when parsing a record definition field-by-field so that
 -- earlier fields are in scope for later fields.
 addNewRecordDefField ::
-  (MonadState (ModuleScopingInterface builtin) m, MonadCompile m) =>
+  (MonadLogger m, MonadState (ModuleScopingInterface builtin) m, MonadWriter [ScopeError] m) =>
   Identifier ->
   Telescope builtin ->
   FieldName ->
   m ()
 addNewRecordDefField ident telescope newField = do
   ModuleScopingInterface {..} <- get
-  case Map.lookup newField recordIdentifiersByField of
+  case Map.lookupIndex newField recordIdentifiersByField of
     Nothing -> return ()
-    Just (existingIdentifier, _) ->
-      throwError $ DeclarationDeclarationShadowing (provenanceOf newField) (Left newField) existingIdentifier
+    Just index -> do
+      -- Note that we retrieve the key stored in the map, rather than using
+      -- `newField`, as the former contains the provenance of the original field.
+      let (existingField, (existingIdentifier, _)) = Map.elemAt index recordIdentifiersByField
+      logDebug MidDetail "Hit"
+      tell
+        [ DeclarationDeclarationShadowing
+            (provenanceOf newField)
+            (Left newField)
+            (existingIdentifier, provenanceOf existingField)
+        ]
 
   put $
     ModuleScopingInterface
@@ -114,14 +133,16 @@ addNewDecl decl = do
   ModuleScopingInterface {..} <- get
   let ident = identifierOf decl
   let name = nameOf ident
-  case Map.lookup name declsIdentifiersByName of
+  case Map.lookup name declsProvenanceByName of
     Nothing -> return ()
-    Just existingIdent ->
-      throwError $ DeclarationDeclarationShadowing (provenanceOf decl) (Right name) existingIdent
+    Just existingDecl -> do
+      logDebug MidDetail "Hit2"
+      tell [DeclarationDeclarationShadowing (provenanceOf decl) (Right name) existingDecl]
+      return ()
 
   put $
     ModuleScopingInterface
-      { declsIdentifiersByName = Map.insert name ident declsIdentifiersByName,
+      { declsProvenanceByName = Map.insert name (ident, provenanceOf decl) declsProvenanceByName,
         ..
       }
 
@@ -136,7 +157,8 @@ data LocalCtx builtin = LocalCtx
   }
 
 type MonadScopeExpr builtin m =
-  ( MonadCompile m,
+  ( MonadLogger m,
+    MonadWriter [ScopeError] m,
     ScopableBuiltin builtin,
     MonadState (ModuleScopingInterface builtin) m,
     MonadReader (LocalCtx builtin) m
@@ -164,20 +186,22 @@ runMonadScopeExprT action = do
         boundCtx = mempty
       }
 
-addBinder :: (MonadScopeExpr builtin m) => GenericBinder expr -> m a -> m a
-addBinder binder continuation = do
-  case getMaybeNamedBinderInfo binder of
-    Nothing -> return ()
-    Just (name, p) -> do
-      maybeFreeVar <- lookupFreeVariable name
-      case maybeFreeVar of
-        Just {} ->
-          -- This restriction is needed so that
-          -- `Vehicle.Compile.ResourceFunctionalisation`
-          -- doesn't accidentally capture variables.
-          throwError $ DeclarationBoundShadowing p name
-        Nothing -> return ()
+checkShadowing :: (MonadScopeExpr builtin m) => GenericBinder expr -> m ()
+checkShadowing binder = case getMaybeNamedBinderInfo binder of
+  Nothing -> return ()
+  Just (name, p) -> do
+    maybeFreeVar <- lookupFreeVariable name
+    case maybeFreeVar of
+      Just existingDecl -> do
+        -- This restriction is needed so that
+        -- `Vehicle.Compile.ResourceFunctionalisation`
+        -- doesn't accidentally capture variables.
+        tell [DeclarationBoundShadowing p name existingDecl]
+        return ()
+      Nothing -> return ()
 
+addBinder :: (MonadReader (LocalCtx builtin) m) => GenericBinder expr -> m a -> m a
+addBinder binder continuation =
   flip local continuation $ \LocalCtx {..} ->
     LocalCtx
       { boundCtx = nameOf binder : boundCtx,
@@ -190,28 +214,30 @@ lookupVariable p name = do
   case maybeResult of
     Just result -> return result
     Nothing -> do
-      nonLocalNames <- concatInNonLocalCtx (Map.keys . declsIdentifiersByName)
+      nonLocalNames <- concatInNonLocalCtx (Map.keys . declsProvenanceByName)
       localNames <- asks (catMaybes . boundCtx)
-      let closestMatches = mispellingsSortedByLikelihood name (localNames <> nonLocalNames)
-      throwError $ UnboundName p name closestMatches
+      let closestMatches = misspellingsSortedByLikelihood name (localNames <> nonLocalNames)
+      tell [UnboundName p name closestMatches]
+      -- Return it as an identifier for now, the error will be picked up later.
+      return $ Left $ Identifier userModulePath name
 
-lookupMaybeVariable :: (MonadScopeExpr builtin m) => Name -> m (Maybe (Either Identifier Ix))
+lookupMaybeVariable :: (MonadReader (LocalCtx builtin) m) => Name -> m (Maybe (Either Identifier Ix))
 lookupMaybeVariable name = do
   maybeFreeVar <- lookupFreeVariable name
   case maybeFreeVar of
-    Just ident -> return $ Just $ Left ident
+    Just (ident, _) -> return $ Just $ Left ident
     Nothing -> do
       maybeIx <- lookupBoundVariable name
       case maybeIx of
         Just ix -> return $ Just $ Right ix
         Nothing -> return Nothing
 
-lookupFreeVariable :: (MonadScopeExpr builtin m) => Name -> m (Maybe Identifier)
+lookupFreeVariable :: (MonadReader (LocalCtx builtin) m) => Name -> m (Maybe DeclProvenance)
 lookupFreeVariable name = do
   LocalCtx {..} <- ask
-  return $ lookupInCombinedContext scopingInterface (Map.lookup name . declsIdentifiersByName) currentModuleCtx importedCtx
+  return $ lookupInCombinedContext scopingInterface (Map.lookup name . declsProvenanceByName) currentModuleCtx importedCtx
 
-lookupBoundVariable :: (MonadScopeExpr builtin m) => Name -> m (Maybe Ix)
+lookupBoundVariable :: (MonadReader (LocalCtx builtin) m) => Name -> m (Maybe Ix)
 lookupBoundVariable name = do
   boundCtx <- asks boundCtx
   return (Ix <$> elemIndex (Just name) boundCtx)
@@ -224,8 +250,9 @@ lookupRecordDefinitionByField field = do
     Nothing -> do
       allFieldsInScope <- concatInNonLocalCtx (Map.keys . recordIdentifiersByField)
       let fieldName = nameOf field
-      let suggestions = mispellingsSortedByLikelihood fieldName (fmap nameOf allFieldsInScope)
-      throwError $ UnboundRecordAccessor (provenanceOf field) fieldName suggestions
+      let suggestions = misspellingsSortedByLikelihood fieldName (fmap nameOf allFieldsInScope)
+      tell [UnboundRecordAccessor (provenanceOf field) fieldName suggestions]
+      return (Identifier userModulePath "unknownRecord", mempty)
 
 lookupRecordDefinitionByFields ::
   (MonadScopeExpr builtin m) =>
@@ -240,7 +267,8 @@ lookupRecordDefinitionByFields p fields = do
     Nothing -> do
       allFieldsByIdentifier <- concatInNonLocalCtx (Map.toList . fieldsByRecordIdentifier)
       let bestMatch = findBestRecordMatch fields allFieldsByIdentifier
-      throwError $ UnmatchedRecord p fields bestMatch
+      tell [UnmatchedRecord p fields bestMatch]
+      return (Identifier userModulePath "unknownRecord", mempty)
 
 isScopingBuiltinModule :: (MonadScopeExpr builtin m) => m Bool
 isScopingBuiltinModule = asks $ isBuiltinModule . currentModulePath
@@ -258,7 +286,7 @@ findBestRecordMatch givenFields possibleFields
       let givenFieldsSet = Set.fromList givenFields
       let matches = fmap (second (calculateMatch givenFieldsSet)) possibleFields
       let (ident, bestMatch) = maximumBy (\(_, m1) (_, m2) -> compareMatches m1 m2) matches
-      if not (null (sharedFields bestMatch) && null (mispellings bestMatch))
+      if not (null (sharedFields bestMatch) && null (misspellings bestMatch))
         then Just (ident, bestMatch)
         else Nothing
 
@@ -269,7 +297,7 @@ compareMatches m1 m2 =
   comparing (length . sharedFields) m1 m2
     <>
     -- Otherwise prioritise matches with the highest number of potential misspellings
-    comparing (length . mispellings) m1 m2
+    comparing (length . misspellings) m1 m2
     <>
     -- Otherwise prioritise matches with the lowest number of total and missing fields
     comparing (\m -> -length (missingFields m) - length (extraFields m)) m1 m2
@@ -281,24 +309,24 @@ calculateMatch recordFields actualFields = do
           { sharedFields = Set.toList $ Set.intersection recordFields actualFields,
             missingFields = Set.toList $ Set.difference actualFields recordFields,
             extraFields = mempty,
-            mispellings = mempty
+            misspellings = mempty
           }
   let extraNames = Set.toList $ Set.difference recordFields actualFields
-  foldr matchMispellings match extraNames
+  foldr matchMisspellings match extraNames
   where
-    matchMispellings :: FieldName -> RecordMatch -> RecordMatch
-    matchMispellings field RecordMatch {..} = case mispellingsSortedByLikelihood field missingFields of
+    matchMisspellings :: FieldName -> RecordMatch -> RecordMatch
+    matchMisspellings field RecordMatch {..} = case misspellingsSortedByLikelihood field missingFields of
       [] ->
         RecordMatch
           { missingFields = missingFields,
-            mispellings = mispellings,
+            misspellings = misspellings,
             extraFields = field : extraFields,
             ..
           }
       matchedField : _ ->
         RecordMatch
           { missingFields = List.delete matchedField missingFields,
-            mispellings = (field, matchedField) : mispellings,
+            misspellings = (field, matchedField) : misspellings,
             extraFields = extraFields,
             ..
           }

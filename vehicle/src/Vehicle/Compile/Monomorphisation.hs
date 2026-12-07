@@ -16,6 +16,7 @@ import Control.Monad.State
   )
 import Control.Monad.Writer.Strict (MonadWriter (..), runWriterT)
 import Data.Bifunctor (Bifunctor (..))
+import Data.Char (isAsciiLower, isAsciiUpper, isDigit)
 import Data.Foldable (Foldable (..), traverse_)
 import Data.HashMap.Strict (HashMap)
 import Data.HashMap.Strict qualified as HashMap
@@ -29,7 +30,6 @@ import Data.Maybe (fromMaybe, mapMaybe)
 import Data.Set qualified as Set (member, unions)
 import Data.Text (Text)
 import Data.Text qualified as Text
-import Vehicle.Compile.Error
 import Vehicle.Compile.Prelude
 import Vehicle.Compile.Print (prettyExternal, prettyFriendly, prettyFriendlyEmptyCtx, prettyVerbose)
 import Vehicle.Data.Builtin.Interface.Print
@@ -54,7 +54,7 @@ import Vehicle.Data.Hashing ()
 -- by Wen et al is a good starting point.
 monomorphise ::
   forall m builtin.
-  (MonadCompile m, Hashable builtin, PrintableBuiltin builtin) =>
+  (MonadLogger m, Hashable builtin, PrintableBuiltin builtin) =>
   Prog builtin ->
   DeclarationFilter builtin ->
   m (Prog builtin)
@@ -78,7 +78,7 @@ type CandidateApplications builtin = Map Identifier (NonEmpty [Arg builtin])
 type SubsitutionSolutions builtin = Map Identifier (Type builtin, HashMap [Arg builtin] Identifier)
 
 type MonadCollect builtin m =
-  ( MonadCompile m,
+  ( MonadLogger m,
     MonadState (CandidateApplications builtin) m,
     MonadWriter (SubsitutionSolutions builtin) m,
     Hashable builtin,
@@ -270,7 +270,7 @@ collectReferences decl =
 -- Forward pass - insert the monorphised identifiers
 
 type MonadInsert builtin m =
-  ( MonadCompile m,
+  ( MonadLogger m,
     MonadReader (SubsitutionSolutions builtin) m,
     Hashable builtin,
     PrintableBuiltin builtin
@@ -337,21 +337,27 @@ getMonomorphisedName ::
   [Arg builtin] ->
   m Text
 getMonomorphisedName name args = do
-  let nameJoiner = "-"
-  let typeJoiner = getTypeJoiner nameJoiner
   let implicits = mapMaybe getImplicitArg args
-  let parts = name : fmap getImplicitName implicits
-  return $
-    Text.replace "\\" "lam" $
-      Text.replace " " nameJoiner $
-        Text.replace "->" "" $
-          Text.intercalate typeJoiner parts
+  let parts = name : fmap (toIdentifierPart . getImplicitName) implicits
+  return $ Text.intercalate "__" parts
 
 getImplicitName :: (PrintableBuiltin builtin) => Type builtin -> Text
 getImplicitName t = layoutAsText $ prettyFriendlyEmptyCtx t
 
-getTypeJoiner :: Text -> Text
-getTypeJoiner nameJoiner = nameJoiner <> nameJoiner
+-- | Converts the printed form of an argument into a fragment of a name that is
+-- a valid identifier in the languages we compile to (e.g. Python), e.g.
+-- `Tensor Real [2, 3]` becomes `Tensor_Real_2_3`. Each run of other characters
+-- becomes a single `_`, so the fragment never contains `__`, which is used to
+-- join the fragments together.
+toIdentifierPart :: Text -> Text
+toIdentifierPart =
+  Text.intercalate "_"
+    . filter (not . Text.null)
+    . Text.split (not . isIdentifierChar)
+    . Text.replace "\\" "lam"
+    . Text.replace "->" " to "
+  where
+    isIdentifierChar c = isAsciiUpper c || isAsciiLower c || isDigit c
 
 --------------------------------------------------------------------------------
 -- Utilities

@@ -17,9 +17,11 @@ data ModuleScopingInterface builtin = ModuleScopingInterface
   { recordIdentifiersByField :: Map FieldName (Identifier, Telescope builtin),
     recordIdentifiersByFields :: Map (Set FieldName) (Identifier, Telescope builtin),
     fieldsByRecordIdentifier :: Map Identifier (Set FieldName),
-    declsIdentifiersByName :: Map Name Identifier
+    -- | The identifiers of the declarations in the module, along with the
+    -- location at which they were declared.
+    declsProvenanceByName :: Map Name DeclProvenance
   }
-  deriving (Generic)
+  deriving stock (Generic)
 
 instance Serialize (ModuleScopingInterface Builtin)
 
@@ -29,14 +31,14 @@ emptyModuleScopingInterface =
     { recordIdentifiersByField = mempty,
       recordIdentifiersByFields = mempty,
       fieldsByRecordIdentifier = mempty,
-      declsIdentifiersByName = mempty
+      declsProvenanceByName = mempty
     }
 
 data ModuleTypingInterface builtin = ModuleTypingInterface
   { instanceDatabase :: InstanceDatabase builtin,
     builtinDatabase :: Map builtin (Type builtin)
   }
-  deriving (Generic)
+  deriving stock (Generic)
 
 instance Serialize (ModuleTypingInterface Builtin)
 
@@ -56,7 +58,7 @@ data ModuleInterface builtin = ModuleInterface
     scopingInterface :: ModuleScopingInterface builtin,
     typingInterface :: ModuleTypingInterface builtin
   }
-  deriving (Generic)
+  deriving stock (Generic)
 
 instance Serialize (ModuleInterface Builtin)
 
